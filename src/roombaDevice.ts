@@ -808,11 +808,11 @@ export class RoombaDevice {
         );
       } else if (newMode === RUN_MODE_IDLE) {
         this.assertReadyForCommand();
-        this.enqueueCommand(
-          'changeToMode(Idle)',
-          () => this.connection.stop(),
-          { refreshDelayMs: 1500, clearTransitionOnError: true },
-        );
+        this.setExpectedTransition('docking', 12_000);
+        this.enqueueCommand('changeToMode(Idle)', (signal) => this.dispatchGoHome(signal), {
+          refreshDelayMs: 1500,
+          clearTransitionOnError: true,
+        });
       }
     });
 
@@ -898,25 +898,11 @@ export class RoombaDevice {
     this.device.addCommandHandler('goHome', () => {
       this.log.info('Go home requested');
       this.assertReadyForCommand();
-      this.enqueueCommand(
-        'goHome',
-        async (signal) => {
-          const status = this.connection.getStatus();
-          if (status.running || status.paused) {
-            this.log.debug('goHome: mission active, stopping before dock');
-            try {
-              await this.connection.stop();
-            } catch (err) {
-              this.log.debug(`goHome: stop() returned ${err}; continuing to dock anyway`);
-            }
-            await this.delayWithAbort(1500, signal);
-          }
-          if (!this.destroyed && !signal.aborted) {
-            await this.connection.dock();
-          }
-        },
-        { refreshDelayMs: 1500, clearTransitionOnError: true },
-      );
+      this.setExpectedTransition('docking', 12_000);
+      this.enqueueCommand('goHome', (signal) => this.dispatchGoHome(signal), {
+        refreshDelayMs: 1500,
+        clearTransitionOnError: true,
+      });
     });
   }
 
@@ -989,7 +975,7 @@ export class RoombaDevice {
     const reached =
       (target === 'running' && status.running) ||
       (target === 'paused' && !status.running) ||
-      (target === 'docking' && (status.docking || status.charging));
+      (target === 'docking' && (status.docking || status.docked));
     if (reached) {
       this.clearExpectedTransition();
       return false;
@@ -1034,19 +1020,80 @@ export class RoombaDevice {
       });
   }
 
-  private delayWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  /**
+   * Send the robot back to its dock cleanly without sending `stop()` first
+   * (on Combo / newer firmwares `stop()` aborts the mission and prevents `dock()`
+   * from moving a paused robot). If the robot is actively running, pause it first
+   * and wait for it to leave the `run` phase before issuing `dock()`.
+   */
+  private async dispatchGoHome(signal?: AbortSignal): Promise<void> {
+    const status = this.connection.getStatus();
+    if (status.docked || status.docking) {
+      this.log.debug(`goHome: robot already ${status.docked ? 'docked' : 'docking'}`);
+      return;
+    }
+    if (status.running) {
+      this.log.debug('goHome: pausing active run before docking');
+      await this.connection.pause();
+      if (this.destroyed || signal?.aborted) return;
+      this.connection.requestRefresh(500);
+      await this.waitUntilNotRunning(10_000, signal);
+      if (this.destroyed || signal?.aborted) return;
+      const latest = this.connection.getStatus();
+      if (latest.docked || latest.docking) {
+        return;
+      }
+    }
+    if (!this.destroyed && !signal?.aborted) {
+      await this.connection.dock();
+    }
+  }
+
+  private waitUntilNotRunning(timeoutMs: number, signal?: AbortSignal): Promise<void> {
+    if (this.destroyed || !this.connection.getStatus().running) {
+      return Promise.resolve();
+    }
     if (signal?.aborted) {
       return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error('Aborted'));
     }
     return new Promise<void>((resolve, reject) => {
-      const onAbort = () => {
-        clearTimeout(timer);
-        reject(signal?.reason instanceof Error ? signal.reason : new Error('Aborted'));
-      };
-      const timer = setTimeout(() => {
+      let settled = false;
+      const cleanup = () => {
+        clearTimeout(timeout);
+        clearInterval(pollTimer);
+        this.connection.off('stateUpdate', onStateUpdate);
+        this.connection.off('disconnected', onDisconnect);
         signal?.removeEventListener('abort', onAbort);
+      };
+      const succeed = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
         resolve();
-      }, ms);
+      };
+      const fail = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+      const onStateUpdate = (status: RoombaStatus) => {
+        if (!status.running) succeed();
+      };
+      const onDisconnect = () => {
+        fail(new Error('Roomba disconnected while waiting to pause before docking'));
+      };
+      const onAbort = () => {
+        fail(signal?.reason instanceof Error ? signal.reason : new Error('Wait aborted'));
+      };
+      const pollTimer = setInterval(() => {
+        this.connection.requestRefresh(0);
+      }, 1000);
+      const timeout = setTimeout(() => {
+        fail(new Error(`Timed out after ${timeoutMs}ms waiting for Roomba to pause before docking`));
+      }, timeoutMs);
+      this.connection.on('stateUpdate', onStateUpdate);
+      this.connection.once('disconnected', onDisconnect);
       signal?.addEventListener('abort', onAbort, { once: true });
     });
   }

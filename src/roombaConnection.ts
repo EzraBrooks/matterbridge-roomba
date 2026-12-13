@@ -361,6 +361,7 @@ export interface RoombaInstalledTool {
 export interface RoombaStatus {
   running: boolean;
   charging: boolean;
+  docked: boolean;
   docking: boolean;
   paused: boolean;
   stuck: boolean;
@@ -817,13 +818,15 @@ export class RoombaConnection extends EventEmitter {
 
     const running = phase === 'run';
     const charging = phase === 'charge' || phase === 'recharge';
+    const docked = charging || phase === 'evac';
     const docking = phase === 'hmUsrDock' || phase === 'hmMidMsn' || phase === 'hmPostMsn';
-    const paused = !running && cycle === 'clean' && phase === 'stop';
+    const paused = !running && cycle !== 'none' && phase === 'stop';
     const stuck = phase === 'stuck';
 
     return {
       running,
       charging,
+      docked,
       docking,
       paused,
       stuck,
@@ -842,7 +845,7 @@ export class RoombaConnection extends EventEmitter {
   }
 
   private getDesiredPollingInterval(status: RoombaStatus): number {
-    return status.running || status.docking ? this.activeRefreshMs : this.idleRefreshMs;
+    return status.running || status.docking || status.paused ? this.activeRefreshMs : this.idleRefreshMs;
   }
 
   private startPolling(): void {
