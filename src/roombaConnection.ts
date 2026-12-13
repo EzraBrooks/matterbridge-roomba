@@ -5,29 +5,19 @@
 import { Local, type RobotState } from 'dorita980';
 import { EventEmitter } from 'events';
 import type { AnsiLogger } from 'matterbridge/logger';
+import {
+  buildRoombaInfo,
+  buildRoombaStatus,
+  classifyRoombaFamily,
+  detectInstalledTool,
+  extractSkippedRegions,
+  formatStateDeltas,
+  mergeDiscoveredRegions,
+  type VerboseStateSignatures,
+} from './roombaState.js';
 
 const ROBOT_CIPHERS = ['AES128-SHA256', 'TLS_AES_256_GCM_SHA384'];
 const CONNECT_TIMEOUT_MS = 30_000;
-
-/**
- * Decode the Roomba's hex-encoded SSID (firmware reports UTF-8 bytes as a
- * hex string, no length prefix). Returns the decoded text, or the original
- * input when it doesn't look like a valid hex pair-string.
- */
-function decodeRoombaSsid(raw: string | undefined): string | undefined {
-  if (!raw) return undefined;
-  if (!/^[0-9a-fA-F]+$/.test(raw) || raw.length % 2 !== 0) return raw;
-  try {
-    const decoded = Buffer.from(raw, 'hex').toString('utf8');
-    // Guard against all-zero / non-printable payloads. Keep the raw string
-    // if the decoded value contains control characters — Matter would
-    // reject those anyway.
-    if (!/^[\x20-\x7E\u00A0-\uFFFF]+$/.test(decoded)) return raw;
-    return decoded;
-  } catch {
-    return raw;
-  }
-}
 
 export interface RoombaRoomConfig {
   /** Matter area ID (uint32). Must be unique per device. Presented to controllers. */
@@ -533,81 +523,20 @@ export class RoombaConnection extends EventEmitter {
   /** Tracks the most recent skip command we emitted, so we don't re-emit on state heartbeats. */
   private lastSkipCommandTime: number | undefined;
 
-  /**
-   * Detect when the user (or anyone) pressed the "skip room" button on the iRobot
-   * app. This is the ONE real-time per-region signal Roomba firmware exposes —
-   * `sqft`/`mssnM` stay at 0 on j5+/j7+ so time-based cycling is the only
-   * automatic fallback, but skips let us advance currentArea precisely when a
-   * human actually moves the robot past a room.
-   */
   private captureSkipCommand(state: RobotState): void {
-    const lc = state.lastCommand;
-    if (!lc || lc.command !== 'skip') return;
-    if (!Array.isArray(lc.regions) || lc.regions.length === 0) return;
-    // lastCommand.time is a seconds-since-epoch timestamp of when the command ran.
-    // Use it to dedup across repeated state heartbeats that echo the same command.
-    if (lc.time === this.lastSkipCommandTime) return;
-    this.lastSkipCommandTime = lc.time;
-    this.emit(
-      'regionsSkipped',
-      lc.regions.map((r) => r.region_id),
-    );
+    const skipped = extractSkippedRegions(state, this.lastSkipCommandTime);
+    if (!skipped) return;
+    this.lastSkipCommandTime = skipped.nextLastSkipCommandTime;
+    this.emit('regionsSkipped', skipped.skippedRegionIds);
   }
 
-  /**
-   * If a `lastCommand` with regions has just arrived, merge its regions into the discovered
-   * map set and emit a `roomsDiscovered` event with the accumulated catalog.
-   * Also emits a per-mission `roomsInMission` event describing what was in the command
-   * we just observed — handy for correlating region IDs with the room you pressed
-   * "Clean" on in the iRobot app.
-   */
   private captureDiscovery(state: RobotState): void {
-    const lc = state.lastCommand;
-    if (!lc || !lc.pmap_id || !Array.isArray(lc.regions) || lc.regions.length === 0) return;
-
-    // Only fire once per distinct mission (lastCommand.time is the mission timestamp).
-    if (lc.time && lc.time === this.lastSeenCommandTime) return;
-    this.lastSeenCommandTime = lc.time;
-
-    const existing = this.discoveredMaps.get(lc.pmap_id) ?? {
-      pmapId: lc.pmap_id,
-      userPmapvId: lc.user_pmapv_id,
-      regions: [],
-    };
-    if (lc.user_pmapv_id) existing.userPmapvId = lc.user_pmapv_id;
-
-    const newRegionIds: string[] = [];
-    for (const region of lc.regions) {
-      if (!region || !region.region_id) continue;
-      if (existing.regions.some((r) => r.regionId === region.region_id)) continue;
-      existing.regions.push({
-        regionId: region.region_id,
-        type: region.type ?? 'rid',
-        firstSeen: Date.now(),
-      });
-      newRegionIds.push(region.region_id);
-    }
-    this.discoveredMaps.set(lc.pmap_id, existing);
-
-    // Per-mission event: tell listeners what was in THIS command (regardless of
-    // whether it's new or a repeat). This is what makes "clean one room, see its id"
-    // work as an identification strategy.
-    this.emit('roomsInMission', {
-      pmapId: lc.pmap_id,
-      userPmapvId: lc.user_pmapv_id,
-      command: lc.command,
-      selectAll: lc.select_all ?? false,
-      regions: lc.regions.map((r) => ({
-        regionId: r.region_id,
-        type: r.type ?? 'rid',
-        params: r.params,
-      })),
-      newRegionIds,
-      time: lc.time,
-    });
-
-    if (newRegionIds.length > 0) {
-      this.emit('roomsDiscovered', Array.from(this.discoveredMaps.values()));
+    const discovery = mergeDiscoveredRegions(this.discoveredMaps, state, this.lastSeenCommandTime);
+    if (!discovery) return;
+    this.lastSeenCommandTime = discovery.nextLastSeenCommandTime;
+    this.emit('roomsInMission', discovery.roomsInMission);
+    if (discovery.roomsDiscovered) {
+      this.emit('roomsDiscovered', discovery.roomsDiscovered);
     }
   }
 
@@ -617,220 +546,28 @@ export class RoombaConnection extends EventEmitter {
   }
 
   /** Signature of the last mission/command/pose/bbmssn slice we logged, for dedup. */
-  private lastVerboseSignatures: { mission?: string; lastCommand?: string; pose?: string; bbmssn?: string } = {};
+  private lastVerboseSignatures: VerboseStateSignatures = {};
 
-  /**
-   * Emit compact one-line log entries for the bits of robot state we care about,
-   * but ONLY when they've changed since the last log. Robot sends heartbeat state
-   * messages every ~2s; without this dedup the log gets spammed with identical lines.
-   */
   private logStateDelta(state: RobotState): void {
-    if (state.cleanMissionStatus) {
-      const cms = state.cleanMissionStatus as typeof state.cleanMissionStatus & { sqft?: number };
-      const sig = `${cms.cycle}|${cms.phase}|${cms.mssnM}|${cms.sqft ?? ''}|${cms.error}|${cms.nMssn}|${cms.notReady}`;
-      if (sig !== this.lastVerboseSignatures.mission) {
-        this.lastVerboseSignatures.mission = sig;
-        this.log.info(
-          `[mission] cycle=${cms.cycle} phase=${cms.phase} mssnM=${cms.mssnM} ` +
-            `sqft=${cms.sqft ?? '-'} err=${cms.error} nMssn=${cms.nMssn} notReady=${cms.notReady}`,
-        );
-      }
-    }
-    const lc = state.lastCommand;
-    if (lc) {
-      const regionList = lc.regions?.map((r) => r.region_id).join(',') ?? '-';
-      const sig = `${lc.command}|${lc.initiator}|${lc.time}|${lc.pmap_id ?? ''}|${regionList}|${lc.ordered}`;
-      if (sig !== this.lastVerboseSignatures.lastCommand) {
-        this.lastVerboseSignatures.lastCommand = sig;
-        this.log.info(
-          `[lastCommand] command=${lc.command} initiator=${lc.initiator} time=${lc.time} ` +
-            `pmap_id=${lc.pmap_id ?? '-'} regions=[${regionList}] ordered=${lc.ordered}`,
-        );
-      }
-    }
-    const pose = (state as { pose?: { point?: { x: number; y: number }; theta?: number } }).pose;
-    if (pose?.point) {
-      // Round pose to integer so every millimetre of robot movement doesn't spam the log.
-      const sig = `${Math.round(pose.point.x)}|${Math.round(pose.point.y)}|${Math.round(pose.theta ?? 0)}`;
-      if (sig !== this.lastVerboseSignatures.pose) {
-        this.lastVerboseSignatures.pose = sig;
-        this.log.info(`[pose] x=${pose.point.x} y=${pose.point.y} theta=${pose.theta}`);
-      }
-    }
-    const bb = (state as { bbmssn?: { aMssnM?: number; nMssnC?: number } }).bbmssn;
-    if (bb?.aMssnM !== undefined) {
-      const sig = `${bb.aMssnM}|${bb.nMssnC}`;
-      if (sig !== this.lastVerboseSignatures.bbmssn) {
-        this.lastVerboseSignatures.bbmssn = sig;
-        this.log.info(`[bbmssn] aMssnM=${bb.aMssnM} nMssnC=${bb.nMssnC}`);
-      }
-    }
-    // Capabilities + installed-tool fields. Only log once per connection when
-    // they appear; they're static per robot/tool-swap and noisy otherwise.
-    const capFields: Array<[string, unknown]> = [
-      ['sku', (state as { sku?: string }).sku],
-      ['cap', (state as { cap?: unknown }).cap],
-      ['tankLvl', (state as { tankLvl?: number }).tankLvl],
-      ['bin', (state as { bin?: unknown }).bin],
-      ['mopReady', (state as { mopReady?: unknown }).mopReady],
-      ['detectedPad', (state as { detectedPad?: unknown }).detectedPad],
-      ['padWetness', (state as { padWetness?: unknown }).padWetness],
-      ['subModSwVer', (state as { subModSwVer?: unknown }).subModSwVer],
-      ['mac', (state as { mac?: unknown }).mac],
-      ['wlcfg', (state as { wlcfg?: unknown }).wlcfg],
-      ['netinfo', (state as { netinfo?: unknown }).netinfo],
-      ['wifistat', (state as { wifistat?: unknown }).wifistat],
-    ];
-    for (const [name, val] of capFields) {
-      if (val === undefined) continue;
-      const sigKey = `cap:${name}`;
-      const sig = JSON.stringify(val);
-      if (sig !== (this.lastVerboseSignatures as Record<string, string>)[sigKey]) {
-        (this.lastVerboseSignatures as Record<string, string>)[sigKey] = sig;
-        this.log.info(`[${name}] ${sig}`);
-      }
+    for (const line of formatStateDeltas(state, this.lastVerboseSignatures)) {
+      this.log.info(line);
     }
   }
 
   getInfo(): RoombaInfo {
-    const s = this.latestState;
-    const cap = (s as { cap?: Record<string, unknown> }).cap ?? {};
-    const asNum = (v: unknown): number => (typeof v === 'number' ? v : 0);
-    const sku = (s.sku as string | undefined) ?? this.config.model ?? 'Roomba';
-    // j-series firmware doesn't populate `hardwareVer` in the MQTT state
-    // stream. Rather than show "unknown" in HA's Matter Info pane, derive a
-    // meaningful value from the SKU + bootloader rev (subModSwVer.mobBtl).
-    // Falls back to the SKU alone when bootloader info is missing.
-    const bootloader = (s.subModSwVer as { mobBtl?: string } | undefined)?.mobBtl;
-    const rawHwVer = s.hardwareVer as string | undefined;
-    const hardwareVer = rawHwVer && rawHwVer !== 'unknown'
-      ? rawHwVer
-      : bootloader
-        ? `${sku} (bootloader ${bootloader})`
-        : sku;
-    return {
-      name: s.name ?? this.config.name ?? `Roomba ${this.config.blid}`,
-      sku,
-      softwareVer: (s.softwareVer as string | undefined) ?? 'unknown',
-      hardwareVer,
-      network: {
-        mac: s.mac,
-        // Roomba firmware reports SSID as a hex-encoded string (e.g.
-        // `426C756520526162626974` for "Blue Rabbit") — straight ASCII bytes,
-        // no length prefix, no UTF-8 surprises we've ever seen. Decode here
-        // so Matter sees the human-readable name. Fall back to the raw value
-        // if decoding fails (non-hex, odd length, etc.).
-        ssid: decodeRoombaSsid(s.wlcfg?.ssid),
-        bssid: s.netinfo?.bssid,
-      },
-      capabilities: {
-        multiPass: asNum(cap.multiPass) >= 1,
-        // Carpet-boost / power-pass indicator varies across firmware generations:
-        //   - 980 / i7 era exposed `cap.carpetBoost` explicitly.
-        //   - 980 also uses `cap.pp` (power-pass) for the same thing.
-        //   - j-series drops the explicit flag but publishes
-        //     `cap.floorTypeDetect` (the sensor that drives auto-boost), which
-        //     any robot with carpet-boost support also has.
-        // Accept any of the three so we don't under-report Max/DeepClean on
-        // newer models that implicitly support them.
-        carpetBoost:
-          asNum(cap.carpetBoost) >= 1 ||
-          asNum(cap.pp) >= 1 ||
-          asNum(cap.floorTypeDetect) >= 1,
-      },
-    };
+    return buildRoombaInfo(this.latestState, this.config);
   }
 
-  /**
-   * Classify the robot into a cleaning-mode family based on its SKU. This drives
-   * which Matter `RvcCleanMode` options the plugin advertises at startup.
-   *
-   * Roomba SKUs follow the pattern `<letter><digits><modifiers>`:
-   *   - j5*, j6*, i7+ (pre-Combo): bin standard, mop reservoir is a sold-separately swap.
-   *   - j7/j9 with "Combo" marker: integrated bin+tank, auto-switches per surface.
-   *   - m6, m8 (Braava): mop-only.
-   *   - i1-i4, 600/700/800/900 series, s9: vacuum-only.
-   *
-   * The Combo identifier isn't in SKU — iRobot uses model suffixes like "J7 Combo".
-   * The cloud API returns distinct SKUs for Combo units (e.g. `j755040`) but the
-   * difference from a non-Combo `j755020` isn't published. Fall back to checking
-   * whether live state ever reports `tankLvl` or `mopReady` — if yes, treat as combo.
-   */
   classifyFamily(): RoombaFamily {
-    const sku = (this.latestState.sku ?? this.config.model ?? '').toString();
-    const head = sku.slice(0, 1).toLowerCase();
-
-    if (head === 'm') return 'mop';
-
-    // Combo detection: live state has revealed tank/mop fields → treat as combo.
-    // This covers j7/j9 Combo, s9+ Combo, and future combo units regardless of SKU.
-    if (this.latestState.tankLvl !== undefined || this.latestState.mopReady !== undefined) {
-      return 'combo';
-    }
-
-    // j/i series: swappable models ship with a swappable bin + optional mop cartridge.
-    // j1-j6 pre-Combo are classic swappable; j7/j9 non-Combo are rare but possible.
-    if ((head === 'j' || head === 'i') && /^[ji][1-6]/.test(sku)) {
-      return 'swappable';
-    }
-
-    // Older vacuum-only models (600-900) and s-series, plus i1-i4.
-    if (head === 's' || /^\d{3}/.test(sku) || (head === 'i' && /^i[1-4]/.test(sku))) {
-      return 'vacuum';
-    }
-
-    // Newer j7/j9 default to combo-ish to surface options; runtime gating still
-    // applies. Unknown SKUs fall back to vacuum-only to avoid false mop promises.
-    if (head === 'j') return 'combo';
-    return 'unknown';
+    return classifyRoombaFamily(this.latestState, this.config.model);
   }
 
-  /**
-   * Read current tool installation from MQTT state. Used to gate which modes
-   * are *currently* available on swappable models (owner physically swapped to
-   * the mop reservoir) and to detect pad faults on combo units.
-   */
   getInstalledTool(): RoombaInstalledTool {
-    const s = this.latestState;
-    const binInstalled = s.bin?.present !== false; // missing field defaults to "present"
-    const mopInstalled =
-      (typeof s.tankLvl === 'number' && s.tankLvl >= 0 && s.bin?.present === false) ||
-      s.mopReady?.tankPresent === true ||
-      (s.detectedPad !== undefined && s.detectedPad !== 'invalid');
-    const padFaulted = s.detectedPad === 'invalid';
-    return { binInstalled, mopInstalled, padFaulted };
+    return detectInstalledTool(this.latestState);
   }
 
   getStatus(): RoombaStatus {
-    const s = this.latestState;
-    const phase = s.cleanMissionStatus?.phase ?? 'charge';
-    const cycle = s.cleanMissionStatus?.cycle ?? 'none';
-    const errorCode = s.cleanMissionStatus?.error ?? 0;
-
-    const running = phase === 'run';
-    const charging = phase === 'charge' || phase === 'recharge';
-    const docking = phase === 'hmUsrDock' || phase === 'hmMidMsn' || phase === 'hmPostMsn';
-    const paused = !running && cycle === 'clean' && phase === 'stop';
-    const stuck = phase === 'stuck';
-
-    return {
-      running,
-      charging,
-      docking,
-      paused,
-      stuck,
-      batteryLevel: s.batPct ?? 0,
-      binFull: s.bin?.full ?? false,
-      tankLevel: s.tankLvl ?? 0,
-      phase,
-      errorCode,
-      cycle,
-      name: s.name ?? this.config.name ?? `Roomba ${this.config.blid}`,
-      missionSqft: s.cleanMissionStatus?.sqft ?? 0,
-      missionElapsedMin: s.cleanMissionStatus?.mssnM ?? 0,
-      avgMissionMin: s.bbmssn?.aMssnM ?? 0,
-      installedTool: this.getInstalledTool(),
-    };
+    return buildRoombaStatus(this.latestState, this.config);
   }
 
   private startPolling(): void {
