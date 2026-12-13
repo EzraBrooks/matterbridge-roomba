@@ -807,7 +807,7 @@ export class RoombaDevice {
       const newMode = request.newMode;
       this.pendingCleanMode = newMode;
       this.log.info(`RvcCleanMode.changeToMode requested: ${newMode}`);
-      const denial = this.validateCleanMode(newMode);
+      const denial = validateCleanMode(newMode, this.family, this.connection.getStatus().installedTool);
       if (denial) {
         // Log only — matterbridge's cluster server will have already accepted
         // the mode change by the time we get here. The denial is surfaced at
@@ -898,94 +898,6 @@ export class RoombaDevice {
   }
 
   /**
-   * Check whether the robot can currently perform the requested clean mode.
-   * Returns an InvalidInMode response struct when it can't (with human-readable
-   * `statusText` the controller surfaces to the user), or `null` when the mode
-   * is fine to proceed.
-   *
-   * Matter spec: ModeBase.ChangeToModeResponse statuses —
-   *   0 = Success, 1 = UnsupportedMode, 2 = GenericFailure, 3 = InvalidInMode.
-   * We use InvalidInMode (3) for tool-mismatch cases; the controller interprets
-   * that as "not possible right now" rather than "the device doesn't support it
-   * at all", which matches the semantics on a swappable robot.
-   */
-  private validateCleanMode(newMode: number): { status: number; statusText: string } | null {
-    const tool = this.connection.getStatus().installedTool;
-    // Every vacuum-power preset (Vacuum / DeepClean / Max / Quick) requires the
-    // bin to be installed on a swappable robot.
-    const isVacuumMode =
-      newMode === CLEAN_MODE_VACUUM ||
-      newMode === CLEAN_MODE_DEEP_CLEAN ||
-      newMode === CLEAN_MODE_MAX ||
-      newMode === CLEAN_MODE_QUICK;
-    const isMopMode = newMode === CLEAN_MODE_MOP;
-    const isComboMode = newMode === CLEAN_MODE_VACUUM_THEN_MOP;
-
-    if (this.family === 'swappable') {
-      if (isMopMode && !tool.mopInstalled) {
-        return {
-          status: 3,
-          statusText: 'Swap in the mop reservoir first — the bin is currently installed.',
-        };
-      }
-      if (isVacuumMode && !tool.binInstalled) {
-        return {
-          status: 3,
-          statusText: 'Swap in the dust bin first — the mop reservoir is currently installed.',
-        };
-      }
-    }
-    if ((isMopMode || isComboMode) && this.family === 'combo' && tool.padFaulted) {
-      return { status: 3, statusText: 'Mop pad is missing or not detected. Reseat the pad.' };
-    }
-    // Combo & mop-only families accept mop modes unconditionally; the robot's
-    // own "pad missing" error will surface via OperationalError if the user
-    // starts cleaning without one.
-    return null;
-  }
-
-  /**
-   * For mop-involving clean modes (Mop, VacuumThenMop), sanity-check the
-   * robot's tank/pad state BEFORE we dispatch the command. Returns the Matter
-   * errorStateId + human-readable statusText when the mission would fail, or
-   * null when we're good to go. Vacuum-only modes always return null.
-   */
-  private preRunMopGuard(mode: number): { errorStateId: number; statusText: string } | null {
-    const isMopMode = mode === CLEAN_MODE_MOP;
-    const isComboMode = mode === CLEAN_MODE_VACUUM_THEN_MOP;
-    if (!isMopMode && !isComboMode) return null;
-    const status = this.connection.getStatus();
-    const tool = status.installedTool;
-
-    // Swappable robots need the mop reservoir swapped in before a mop mission.
-    // Already enforced by validateCleanMode; double-check for combo/mop
-    // families below.
-    if (tool.padFaulted) {
-      return {
-        errorStateId: RvcOperationalState.ErrorState.MopCleaningPadMissing,
-        statusText: 'Mop cleaning pad is missing or unreadable. Reseat the pad before starting.',
-      };
-    }
-    // Combo / mop-only robots: tank must be present on the robot.
-    if ((this.family === 'combo' || this.family === 'mop') && tool.mopInstalled === false) {
-      return {
-        errorStateId: RvcOperationalState.ErrorState.WaterTankMissing,
-        statusText: 'Water tank is not installed. Attach the tank and retry.',
-      };
-    }
-    // Tank installed but empty. Only check when the robot has actually
-    // reported a non-zero level at some point this session (robotHasSeenTank
-    // gate) — without that, a vacuum-only robot would trip this every time.
-    if (this.robotHasSeenTank && status.tankLevel === 0) {
-      return {
-        errorStateId: RvcOperationalState.ErrorState.WaterTankEmpty,
-        statusText: 'Water tank is empty. Refill and retry.',
-      };
-    }
-    return null;
-  }
-
-  /**
    * Decide between a whole-home and a room-targeted clean based on the current
    * `selectedAreas`. Called when the controller transitions RvcRunMode -> Cleaning.
    */
@@ -995,7 +907,8 @@ export class RoombaDevice {
     // user sees a helpful message in the log and Matter's RvcOperationalState
     // stays in whatever state it was, rather than going Running on a no-op clean.
     if (this.pendingCleanMode !== undefined) {
-      const denial = this.validateCleanMode(this.pendingCleanMode);
+      const status = this.connection.getStatus();
+      const denial = validateCleanMode(this.pendingCleanMode, this.family, status.installedTool);
       if (denial) {
         this.log.error(
           `Cannot start clean: selected clean mode ${this.pendingCleanMode} is unavailable — ${denial.statusText}`,
@@ -1010,7 +923,7 @@ export class RoombaDevice {
       // controller shows a meaningful reason and the robot never starts a
       // doomed mission. Roomba firmware itself will raise these eventually
       // mid-run but by then the user is confused.
-      const mopGuard = this.preRunMopGuard(this.pendingCleanMode);
+      const mopGuard = preRunMopGuard(this.pendingCleanMode, this.family, status, this.robotHasSeenTank);
       if (mopGuard) {
         this.log.error(
           `Cannot start mop/combo clean: ${mopGuard.statusText} (Matter errorStateId=${mopGuard.errorStateId})`,
@@ -1597,6 +1510,101 @@ export class RoombaDevice {
     const status = this.connection.getStatus();
     this.updateMatterState(status);
   }
+}
+
+/**
+ * Check whether the robot can currently perform the requested clean mode.
+ * Returns an InvalidInMode response struct when it can't (with human-readable
+ * `statusText` the controller surfaces to the user), or `null` when the mode
+ * is fine to proceed.
+ *
+ * Matter spec: ModeBase.ChangeToModeResponse statuses —
+ *   0 = Success, 1 = UnsupportedMode, 2 = GenericFailure, 3 = InvalidInMode.
+ * We use InvalidInMode (3) for tool-mismatch cases; the controller interprets
+ * that as "not possible right now" rather than "the device doesn't support it
+ * at all", which matches the semantics on a swappable robot.
+ */
+export function validateCleanMode(
+  newMode: number,
+  family: RoombaFamily,
+  tool: RoombaStatus['installedTool'],
+): { status: number; statusText: string } | null {
+  // Every vacuum-power preset (Vacuum / DeepClean / Max / Quick) requires the
+  // bin to be installed on a swappable robot.
+  const isVacuumMode =
+    newMode === CLEAN_MODE_VACUUM ||
+    newMode === CLEAN_MODE_DEEP_CLEAN ||
+    newMode === CLEAN_MODE_MAX ||
+    newMode === CLEAN_MODE_QUICK;
+  const isMopMode = newMode === CLEAN_MODE_MOP;
+  const isComboMode = newMode === CLEAN_MODE_VACUUM_THEN_MOP;
+
+  if (family === 'swappable') {
+    if (isMopMode && !tool.mopInstalled) {
+      return {
+        status: 3,
+        statusText: 'Swap in the mop reservoir first — the bin is currently installed.',
+      };
+    }
+    if (isVacuumMode && !tool.binInstalled) {
+      return {
+        status: 3,
+        statusText: 'Swap in the dust bin first — the mop reservoir is currently installed.',
+      };
+    }
+  }
+  if ((isMopMode || isComboMode) && family === 'combo' && tool.padFaulted) {
+    return { status: 3, statusText: 'Mop pad is missing or not detected. Reseat the pad.' };
+  }
+  // Combo & mop-only families accept mop modes unconditionally; the robot's
+  // own "pad missing" error will surface via OperationalError if the user
+  // starts cleaning without one.
+  return null;
+}
+
+/**
+ * For mop-involving clean modes (Mop, VacuumThenMop), sanity-check the
+ * robot's tank/pad state BEFORE we dispatch the command. Returns the Matter
+ * errorStateId + human-readable statusText when the mission would fail, or
+ * null when we're good to go. Vacuum-only modes always return null.
+ */
+export function preRunMopGuard(
+  mode: number,
+  family: RoombaFamily,
+  status: Pick<RoombaStatus, 'installedTool' | 'tankLevel'>,
+  robotHasSeenTank: boolean,
+): { errorStateId: number; statusText: string } | null {
+  const isMopMode = mode === CLEAN_MODE_MOP;
+  const isComboMode = mode === CLEAN_MODE_VACUUM_THEN_MOP;
+  if (!isMopMode && !isComboMode) return null;
+  const tool = status.installedTool;
+
+  // Swappable robots need the mop reservoir swapped in before a mop mission.
+  // Already enforced by validateCleanMode; double-check for combo/mop
+  // families below.
+  if (tool.padFaulted) {
+    return {
+      errorStateId: RvcOperationalState.ErrorState.MopCleaningPadMissing,
+      statusText: 'Mop cleaning pad is missing or unreadable. Reseat the pad before starting.',
+    };
+  }
+  // Combo / mop-only robots: tank must be present on the robot.
+  if ((family === 'combo' || family === 'mop') && tool.mopInstalled === false) {
+    return {
+      errorStateId: RvcOperationalState.ErrorState.WaterTankMissing,
+      statusText: 'Water tank is not installed. Attach the tank and retry.',
+    };
+  }
+  // Tank installed but empty. Only check when the robot has actually
+  // reported a non-zero level at some point this session (robotHasSeenTank
+  // gate) — without that, a vacuum-only robot would trip this every time.
+  if (robotHasSeenTank && status.tankLevel === 0) {
+    return {
+      errorStateId: RvcOperationalState.ErrorState.WaterTankEmpty,
+      statusText: 'Water tank is empty. Refill and retry.',
+    };
+  }
+  return null;
 }
 
 /**
