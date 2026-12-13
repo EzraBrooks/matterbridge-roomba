@@ -6,10 +6,19 @@
 import { RoboticVacuumCleaner, MatterbridgeRvcOperationalStateServer } from 'matterbridge/devices';
 import { MatterbridgeServiceAreaServer } from 'matterbridge';
 import { RvcRunMode, RvcCleanMode, RvcOperationalState, ServiceArea } from 'matterbridge/matter/clusters';
+import PQueue from 'p-queue';
 import type { AnsiLogger } from 'matterbridge/logger';
-import type { RoombaConnection, RoombaInfo, RoombaStatus, RoombaRoomConfig, RoombaMapConfig } from './roombaConnection.js';
+import type {
+  RoombaConnection,
+  RoombaInfo,
+  RoombaStatus,
+  RoombaRoomConfig,
+  RoombaMapConfig,
+  RoombaUpdate,
+} from './roombaConnection.js';
 import { buildSupportedAreas, buildSupportedMaps } from './serviceAreaBuilder.js';
 import type { RoombaFamily } from './roombaConnection.js';
+import { sleepWithAbort } from './utils.js';
 
 /**
  * Subclass of matterbridge's RoboticVacuumCleaner that enables the
@@ -363,7 +372,6 @@ export class RoombaDevice {
     );
 
     this.configureCommandHandlers();
-    this.listenForStateUpdates();
   }
 
   /**
@@ -757,13 +765,10 @@ export class RoombaDevice {
 
   private configureCommandHandlers(): void {
     // Identify: make the robot beep
-    this.device.addCommandHandler('identify', async () => {
+    this.device.addCommandHandler('identify', () => {
       this.log.info(`Identify requested for ${this.connection.getDeviceName()}`);
-      try {
-        await this.connection.find();
-      } catch (err) {
-        this.log.warn(`Failed to identify robot: ${err}`);
-      }
+      this.assertReadyForCommand();
+      this.enqueueCommand('identify', () => this.connection.find());
     });
 
     // RvcRunMode: change run mode (start/stop cleaning).
@@ -775,25 +780,45 @@ export class RoombaDevice {
     // Fully-qualified name because the short key 'changeToMode' also targets
     // ModeSelect and would collide with RvcCleanMode.changeToMode (whose mode
     // ids 1-4 overlap with our run-mode ids numerically).
-    this.device.addCommandHandler('RvcRunMode.changeToMode', async ({ request }) => {
+    this.device.addCommandHandler('RvcRunMode.changeToMode', ({ request }) => {
       const newMode = request.newMode;
       this.log.info(`RvcRunMode.changeToMode requested: ${newMode}`);
-      try {
-        if (newMode === RUN_MODE_CLEANING) {
-          const status = this.connection.getStatus();
-          if (status.paused) {
-            await this.connection.resume();
-          } else {
-            await this.startCleaning();
-          }
-        } else if (newMode === RUN_MODE_MAPPING) {
-          this.log.info('Starting mapping / training run');
-          await this.connection.train();
-        } else if (newMode === RUN_MODE_IDLE) {
-          await this.connection.stop();
+      if (newMode === RUN_MODE_CLEANING) {
+        this.assertReadyForCommand();
+        const status = this.connection.getStatus();
+        if (!status.paused) {
+          this.validateBeforeCleaning();
         }
-      } catch (err) {
-        this.log.warn(`Failed to change run mode: ${err}`);
+        this.setExpectedTransition('running', 8_000);
+        this.enqueueCommand(
+          'changeToMode(Cleaning)',
+          async () => {
+            const latestStatus = this.connection.getStatus();
+            if (latestStatus.paused) {
+              await this.connection.resume();
+            } else {
+              await this.startCleaning();
+            }
+          },
+          { refreshDelayMs: 1500, clearTransitionOnError: true },
+        );
+      } else if (newMode === RUN_MODE_MAPPING) {
+        this.assertReadyForCommand();
+        this.setExpectedTransition('running', 8_000);
+        this.enqueueCommand(
+          'changeToMode(Mapping)',
+          async () => {
+            this.log.info('Starting mapping / training run');
+            await this.connection.train();
+          },
+          { refreshDelayMs: 1500, clearTransitionOnError: true },
+        );
+      } else if (newMode === RUN_MODE_IDLE) {
+        this.assertReadyForCommand();
+        this.enqueueCommand('changeToMode(Idle)', () => this.connection.stop(), {
+          refreshDelayMs: 1500,
+          clearTransitionOnError: true,
+        });
       }
     });
 
@@ -854,47 +879,184 @@ export class RoombaDevice {
     // — which covers the user-facing path today.
 
     // RvcOperationalState: pause, resume, goHome
-    this.device.addCommandHandler('pause', async () => {
+    // Synchronous pre-flight checks fail loudly inside the Matter transaction,
+    // while serialized MQTT dispatch runs on commandQueue so invokes stay non-blocking.
+    this.device.addCommandHandler('pause', () => {
       this.log.info('Pause requested');
-      try {
-        await this.connection.pause();
-      } catch (err) {
-        this.log.warn(`Failed to pause: ${err}`);
-      }
+      this.assertReadyForCommand();
+      this.setExpectedTransition('paused', 8_000);
+      this.enqueueCommand('pause', () => this.connection.pause(), {
+        refreshDelayMs: 1500,
+        clearTransitionOnError: true,
+      });
     });
 
-    this.device.addCommandHandler('resume', async () => {
+    this.device.addCommandHandler('resume', () => {
       this.log.info('Resume requested');
-      try {
-        await this.connection.resume();
-      } catch (err) {
-        this.log.warn(`Failed to resume: ${err}`);
-      }
+      this.assertReadyForCommand();
+      this.setExpectedTransition('running', 8_000);
+      this.enqueueCommand('resume', () => this.connection.resume(), {
+        refreshDelayMs: 1500,
+        clearTransitionOnError: true,
+      });
     });
 
-    this.device.addCommandHandler('goHome', async () => {
+    this.device.addCommandHandler('goHome', () => {
       this.log.info('Go home requested');
-      try {
-        // Some Roomba firmwares auto-resume a paused mission when the robot reaches
-        // the dock — it bounces off, completes, redocks, loops. Sending `stop()`
-        // first cancels the active/paused mission so the subsequent `dock()` results
-        // in a clean single-dock with no mission to resume.
-        const status = this.connection.getStatus();
-        if (status.running || status.paused) {
-          this.log.debug('goHome: mission active, stopping before dock');
-          try {
-            await this.connection.stop();
-          } catch (err) {
-            this.log.debug(`goHome: stop() returned ${err}; continuing to dock anyway`);
+      this.assertReadyForCommand();
+      this.enqueueCommand(
+        'goHome',
+        async (signal) => {
+          const status = this.connection.getStatus();
+          if (status.running || status.paused) {
+            this.log.debug('goHome: mission active, stopping before dock');
+            try {
+              await this.connection.stop();
+            } catch (err) {
+              this.log.debug(`goHome: stop() returned ${err}; continuing to dock anyway`);
+            }
+            await sleepWithAbort(1500, signal);
           }
-          // Brief settle time so the robot processes the stop before we tell it to dock.
-          await new Promise((resolve) => setTimeout(resolve, 1500));
-        }
-        await this.connection.dock();
-      } catch (err) {
-        this.log.warn(`Failed to dock: ${err}`);
-      }
+          if (!this.disposed && !signal.aborted) {
+            await this.connection.dock();
+          }
+        },
+        { refreshDelayMs: 1500, clearTransitionOnError: true },
+      );
     });
+  }
+
+  private readonly commandQueue = new PQueue({ concurrency: 1 });
+  private commandAbort: AbortController | null = null;
+  private disposed = false;
+  private expectedTransition: { target: 'running' | 'paused' | 'docking'; timer: ReturnType<typeof setTimeout> } | null =
+    null;
+
+  /**
+   * Cancel queued commands and timers during platform shutdown.
+   */
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.endpointActive = false;
+    this.clearExpectedTransition();
+    this.commandAbort?.abort(new Error('Device disposed'));
+    this.commandAbort = null;
+    this.commandQueue.clear();
+  }
+
+  private assertReadyForCommand(): void {
+    if (this.disposed) {
+      throw new Error(`Roomba device ${this.deviceName} has been disposed`);
+    }
+    if (!this.connection.isConnected()) {
+      throw new Error(`Roomba ${this.deviceName} is not connected`);
+    }
+  }
+
+  private setExpectedTransition(target: 'running' | 'paused' | 'docking', ttlMs: number): void {
+    this.clearExpectedTransition();
+    this.lastPushed.runMode = undefined;
+    this.lastPushed.opState = undefined;
+    const timer = setTimeout(() => {
+      this.expectedTransition = null;
+      this.connection.requestRefresh(0);
+      this.updateMatterState(this.connection.getStatus());
+    }, ttlMs);
+    timer.unref?.();
+    this.expectedTransition = { target, timer };
+  }
+
+  private clearExpectedTransition(): void {
+    if (!this.expectedTransition) return;
+    clearTimeout(this.expectedTransition.timer);
+    this.expectedTransition = null;
+  }
+
+  private shouldHoldForTransition(status: RoombaStatus): boolean {
+    if (!this.expectedTransition) return false;
+    if (status.errorCode !== 0 || status.stuck) {
+      this.clearExpectedTransition();
+      return false;
+    }
+    const target = this.expectedTransition.target;
+    const reached =
+      (target === 'running' && status.running) ||
+      (target === 'paused' && !status.running) ||
+      (target === 'docking' && (status.docking || status.charging));
+    if (reached) {
+      this.clearExpectedTransition();
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Supersede any queued/waiting command and enqueue a serialized MQTT command
+   * via p-queue so commands run strictly one at a time without silently dropping
+   * user requests.
+   */
+  private enqueueCommand(
+    label: string,
+    fn: (signal: AbortSignal) => Promise<void>,
+    options: { refreshDelayMs?: number; clearTransitionOnError?: boolean } = {},
+  ): void {
+    this.commandAbort?.abort(new Error(`Superseded by ${label}`));
+    this.commandQueue.clear();
+    const controller = new AbortController();
+    this.commandAbort = controller;
+
+    void this.commandQueue
+      .add(async () => {
+        if (this.disposed || controller.signal.aborted) return;
+        await fn(controller.signal);
+        if (!this.disposed && !controller.signal.aborted && options.refreshDelayMs !== undefined) {
+          this.connection.requestRefresh(options.refreshDelayMs);
+        }
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || this.disposed) {
+          this.log.debug(`Command ${label} cancelled: ${err}`);
+          return;
+        }
+        this.log.warn(`Command ${label} failed: ${err}`);
+        if (options.clearTransitionOnError) {
+          this.clearExpectedTransition();
+          this.connection.requestRefresh(0);
+          this.updateMatterState(this.connection.getStatus());
+        }
+      });
+  }
+
+  /**
+   * Synchronously validate pending clean mode & hardware state (pad/tank/bin)
+   * so doomed missions fail loudly during the Matter command handler before
+   * transitioning RunMode/OperationalState.
+   */
+  private validateBeforeCleaning(): void {
+    if (this.pendingCleanMode === undefined) return;
+    const status = this.connection.getStatus();
+    const denial = validateCleanMode(this.pendingCleanMode, this.family, status.installedTool);
+    if (denial) {
+      this.log.error(
+        `Cannot start clean: selected clean mode ${this.pendingCleanMode} is unavailable — ${denial.statusText}`,
+      );
+      throw new Error(denial.statusText);
+    }
+
+    const mopGuard = preRunMopGuard(this.pendingCleanMode, this.family, status, this.robotHasSeenTank);
+    if (mopGuard) {
+      this.log.error(
+        `Cannot start mop/combo clean: ${mopGuard.statusText} (Matter errorStateId=${mopGuard.errorStateId})`,
+      );
+      try {
+        const payload = { errorStateId: mopGuard.errorStateId, errorStateLabel: mopGuard.statusText };
+        this.device.setAttribute('rvcOperationalState', 'operationalError', payload, this.log);
+      } catch (err) {
+        this.log.debug(`Pre-run mop-guard error surfacing failed: ${err}`);
+      }
+      throw new Error(mopGuard.statusText);
+    }
   }
 
   /**
@@ -902,46 +1064,7 @@ export class RoombaDevice {
    * `selectedAreas`. Called when the controller transitions RvcRunMode -> Cleaning.
    */
   private async startCleaning(): Promise<void> {
-    // Gate against tool-mismatch: swappable robots can't do Mop with the bin
-    // installed or Vacuum with the mop reservoir installed. Throw early so the
-    // user sees a helpful message in the log and Matter's RvcOperationalState
-    // stays in whatever state it was, rather than going Running on a no-op clean.
     if (this.pendingCleanMode !== undefined) {
-      const status = this.connection.getStatus();
-      const denial = validateCleanMode(this.pendingCleanMode, this.family, status.installedTool);
-      if (denial) {
-        this.log.error(
-          `Cannot start clean: selected clean mode ${this.pendingCleanMode} is unavailable — ${denial.statusText}`,
-        );
-        throw new Error(denial.statusText);
-      }
-
-      // Pre-run mop/water guard (Matter 1.4 §7.4.7.1 ErrorStateEnum 68-71).
-      // For any mop-involving mode on a combo or mop-only robot, surface
-      // MopCleaningPadMissing / WaterTankMissing / WaterTankEmpty as an
-      // OperationalError + event BEFORE dispatching the clean — so the
-      // controller shows a meaningful reason and the robot never starts a
-      // doomed mission. Roomba firmware itself will raise these eventually
-      // mid-run but by then the user is confused.
-      const mopGuard = preRunMopGuard(this.pendingCleanMode, this.family, status, this.robotHasSeenTank);
-      if (mopGuard) {
-        this.log.error(
-          `Cannot start mop/combo clean: ${mopGuard.statusText} (Matter errorStateId=${mopGuard.errorStateId})`,
-        );
-        // Surface the error state before throwing so Apple Home shows the
-        // right icon/notification rather than a generic failure. Setting the
-        // attribute is enough — matter.js's OperationalStateServer auto-emits
-        // the `operationalError` event (payload `{ errorState }`) on the
-        // attribute change, so we must NOT also trigger it manually (double
-        // event + wrong payload shape).
-        try {
-          const payload = { errorStateId: mopGuard.errorStateId, errorStateLabel: mopGuard.statusText };
-          this.device.setAttribute('rvcOperationalState', 'operationalError', payload, this.log);
-        } catch (err) {
-          this.log.debug(`Pre-run mop-guard error surfacing failed: ${err}`);
-        }
-        throw new Error(mopGuard.statusText);
-      }
       // Apply the Roomba-side cleaning preset (carpet boost + passes) that
       // matches the selected Matter mode. The robot remembers these
       // persistently, so the subsequent `clean()`/`cleanRoom()` picks them up.
@@ -1129,17 +1252,15 @@ export class RoombaDevice {
     }
   }
 
-  private listenForStateUpdates(): void {
-    this.connection.on('stateUpdate', (status: RoombaStatus) => {
-      this.updateMatterState(status);
-    });
-    // User pressed "skip room" on the iRobot app — immediately advance currentArea
-    // past the skipped region if it matches one we're tracking. This is the most
-    // reliable real-time signal for per-region transitions; time-based cycling is
-    // only a fallback when no skip is observed.
-    this.connection.on('regionsSkipped', (skippedRegionIds: string[]) => {
-      this.handleRegionsSkipped(skippedRegionIds);
-    });
+  /**
+   * Apply a coalesced robot update linearly: advance skipped regions first so
+   * the ratchet updates before `updateMatterState` evaluates progress.
+   */
+  applyRoombaUpdate(update: RoombaUpdate): void {
+    if (update.skippedRegionIds) {
+      this.handleRegionsSkipped(update.skippedRegionIds);
+    }
+    this.updateMatterState(update.status);
   }
 
   /**
@@ -1245,21 +1366,50 @@ export class RoombaDevice {
   private robotHasSeenTank = false;
 
   /**
+   * Read the live cluster attribute from Matterbridge (falling back to lastPushed
+   * when getAttribute is unavailable or throws), so internal Matterbridge mutations
+   * never cause missed reconciliations or redundant "from X to X" writes.
+   */
+  private readCurrentAttribute<T>(cluster: string, attribute: string, fallback: T | undefined): T | undefined {
+    const dev = this.device as unknown as {
+      getAttribute?: (cluster: string, attribute: string, log?: AnsiLogger) => unknown;
+    };
+    if (typeof dev.getAttribute !== 'function') {
+      return fallback;
+    }
+    try {
+      const value = dev.getAttribute(cluster, attribute);
+      return value !== undefined ? (value as T) : fallback;
+    } catch {
+      return fallback;
+    }
+  }
+
+  /**
    * Push current Roomba state to the Matter device attributes, skipping writes whose
-   * value hasn't changed since the previous push.
+   * value already matches live endpoint state.
    */
   updateMatterState(status: RoombaStatus): void {
-    if (!this.endpointActive) return;
+    if (!this.endpointActive || this.disposed) return;
     try {
-      const runMode = statusToRunMode(status);
-      if (runMode !== this.lastPushed.runMode) {
-        this.device.setAttribute('rvcRunMode', 'currentMode', runMode, this.log);
+      const holdTransition = this.shouldHoldForTransition(status);
+      if (!holdTransition) {
+        const runMode = statusToRunMode(status);
+        const currentRunMode = this.readCurrentAttribute<number>('rvcRunMode', 'currentMode', this.lastPushed.runMode);
+        if (runMode !== currentRunMode) {
+          this.device.setAttribute('rvcRunMode', 'currentMode', runMode, this.log);
+        }
         this.lastPushed.runMode = runMode;
-      }
 
-      const opState = statusToOperationalState(status);
-      if (opState !== this.lastPushed.opState) {
-        this.device.setAttribute('rvcOperationalState', 'operationalState', opState, this.log);
+        const opState = statusToOperationalState(status);
+        const currentOpState = this.readCurrentAttribute<number>(
+          'rvcOperationalState',
+          'operationalState',
+          this.lastPushed.opState,
+        );
+        if (opState !== currentOpState) {
+          this.device.setAttribute('rvcOperationalState', 'operationalState', opState, this.log);
+        }
         this.lastPushed.opState = opState;
       }
 

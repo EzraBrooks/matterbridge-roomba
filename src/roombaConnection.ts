@@ -3,7 +3,7 @@
  */
 
 import { Local, type RobotState } from 'dorita980';
-import { EventEmitter } from 'events';
+import PQueue from 'p-queue';
 import type { AnsiLogger } from 'matterbridge/logger';
 
 const ROBOT_CIPHERS = ['AES128-SHA256', 'TLS_AES_256_GCM_SHA384'];
@@ -380,24 +380,53 @@ export interface RoombaStatus {
   installedTool: RoombaInstalledTool;
 }
 
-export class RoombaConnection extends EventEmitter {
+export interface RoomsInMissionUpdate {
+  pmapId: string;
+  userPmapvId?: string;
+  command?: string;
+  selectAll: boolean;
+  regions: Array<{ regionId: string; type: string; params?: Record<string, unknown> }>;
+  newRegionIds: string[];
+  time?: number;
+}
+
+export interface RoombaUpdate {
+  status: RoombaStatus;
+  skippedRegionIds?: string[];
+  roomsInMission?: RoomsInMissionUpdate;
+  roomsDiscovered?: DiscoveredMap[];
+}
+
+interface UpdateWatcher {
+  pending: RoombaUpdate | null;
+  closed: boolean;
+  wake: (() => void) | null;
+}
+
+export class RoombaConnection {
   private robot: Local | null = null;
   private cipherIndex = 0;
   private connected = false;
   private connecting = false;
-  private disconnectEmitted = false;
   private latestState: RobotState = {};
   private refreshTimer: ReturnType<typeof setInterval> | null = null;
+  private postCommandRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly refreshQueue = new PQueue({
+    concurrency: 1,
+    timeout: 8_000,
+    throwOnTimeout: true,
+  });
+  private currentRefreshIntervalMs = 0;
   private readonly activeRefreshMs: number;
   private readonly idleRefreshMs: number;
   /** Accumulated map of pmap_id -> discovered rooms, populated while `discoverRooms` is on. */
   private readonly discoveredMaps = new Map<string, DiscoveredMap>();
+  private readonly watchers = new Set<UpdateWatcher>();
 
   constructor(
     private readonly config: RoombaDeviceConfig,
     private readonly log: AnsiLogger,
   ) {
-    super();
     this.activeRefreshMs = (config.refreshInterval ?? 10) * 1000;
     this.idleRefreshMs = (config.idleRefreshInterval ?? 120) * 1000;
   }
@@ -414,7 +443,6 @@ export class RoombaConnection extends EventEmitter {
         try {
           await this.attemptConnect(cipher);
           this.log.info(`Connected to Roomba ${this.config.blid}`);
-          this.disconnectEmitted = false;
           return;
         } catch (err) {
           this.log.warn(`Connection failed with cipher ${cipher}: ${err}`);
@@ -453,9 +481,9 @@ export class RoombaConnection extends EventEmitter {
         });
 
         this.robot.on('state', (state: RobotState) => {
-          this.mergeState(state);
+          const update = this.mergeState(state);
           if (this.config.verboseState) this.logStateDelta(state);
-          this.emit('stateUpdate', this.getStatus());
+          this.publishUpdate(update);
         });
 
         this.robot.on('close', () => {
@@ -498,13 +526,13 @@ export class RoombaConnection extends EventEmitter {
   }
 
   private handleDisconnect(reason: string): void {
+    const wasConnected = this.connected;
     this.connected = false;
     this.stopPolling();
     this.teardownRobot();
-    if (!this.disconnectEmitted) {
-      this.disconnectEmitted = true;
-      this.log.debug(`Roomba ${this.config.blid} disconnect emitted (reason: ${reason})`);
-      this.emit('disconnected');
+    if (wasConnected) {
+      this.log.debug(`Roomba ${this.config.blid} disconnected (reason: ${reason})`);
+      this.closeWatchers();
     }
   }
 
@@ -523,19 +551,108 @@ export class RoombaConnection extends EventEmitter {
     this.robot = null;
   }
 
-  private mergeState(state: RobotState): void {
+  private publishUpdate(update: RoombaUpdate): void {
+    for (const watcher of this.watchers) {
+      if (watcher.pending) {
+        watcher.pending = {
+          status: update.status,
+          skippedRegionIds:
+            watcher.pending.skippedRegionIds || update.skippedRegionIds
+              ? [...(watcher.pending.skippedRegionIds ?? []), ...(update.skippedRegionIds ?? [])]
+              : undefined,
+          roomsInMission: update.roomsInMission ?? watcher.pending.roomsInMission,
+          roomsDiscovered: update.roomsDiscovered ?? watcher.pending.roomsDiscovered,
+        };
+      } else {
+        watcher.pending = update;
+      }
+      const wake = watcher.wake;
+      watcher.wake = null;
+      wake?.();
+    }
+  }
+
+  private closeWatchers(): void {
+    for (const watcher of this.watchers) {
+      watcher.closed = true;
+      const wake = watcher.wake;
+      watcher.wake = null;
+      wake?.();
+    }
+  }
+
+  /**
+   * Coalescing async stream of robot state updates for the current connection.
+   * Exits cleanly when the robot disconnects or `signal` aborts.
+   */
+  async *watchUpdates(signal?: AbortSignal): AsyncGenerator<RoombaUpdate> {
+    if (!this.connected || signal?.aborted) return;
+    const watcher: UpdateWatcher = { pending: null, closed: false, wake: null };
+    const onAbort = () => {
+      watcher.closed = true;
+      const wake = watcher.wake;
+      watcher.wake = null;
+      wake?.();
+    };
+    this.watchers.add(watcher);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      while (!watcher.closed && !signal?.aborted) {
+        if (watcher.pending) {
+          const next = watcher.pending;
+          watcher.pending = null;
+          yield next;
+          continue;
+        }
+        await new Promise<void>((resolve) => {
+          watcher.wake = resolve;
+        });
+      }
+      if (watcher.pending && !signal?.aborted) {
+        const next = watcher.pending;
+        watcher.pending = null;
+        yield next;
+      }
+    } finally {
+      this.watchers.delete(watcher);
+      signal?.removeEventListener('abort', onAbort);
+    }
+  }
+
+  /**
+   * Wait until `predicate(status)` becomes true. Rejects on disconnect or abort/timeout.
+   */
+  async waitForStatus(predicate: (status: RoombaStatus) => boolean, signal?: AbortSignal): Promise<RoombaStatus> {
+    const current = this.getStatus();
+    if (predicate(current)) return current;
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error ? signal.reason : new Error('Aborted');
+    }
+    for await (const update of this.watchUpdates(signal)) {
+      if (predicate(update.status)) return update.status;
+    }
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error ? signal.reason : new Error('Aborted');
+    }
+    throw new Error(`Roomba ${this.config.blid} disconnected while waiting for status`);
+  }
+
+  private mergeState(state: RobotState): RoombaUpdate {
     Object.assign(this.latestState, state);
     const discovery = mergeDiscoveredRegions(this.discoveredMaps, state, this.lastSeenCommandTime);
     if (discovery) {
       this.lastSeenCommandTime = discovery.time;
-      this.emit('roomsInMission', discovery.roomsInMission);
-      if (discovery.roomsDiscovered) this.emit('roomsDiscovered', discovery.roomsDiscovered);
     }
     const skipped = extractSkippedRegions(state, this.lastSkipCommandTime);
     if (skipped) {
       this.lastSkipCommandTime = skipped.time;
-      this.emit('regionsSkipped', skipped.skippedRegionIds);
     }
+    return {
+      status: this.getStatus(),
+      skippedRegionIds: skipped?.skippedRegionIds,
+      roomsInMission: discovery?.roomsInMission,
+      roomsDiscovered: discovery?.roomsDiscovered,
+    };
   }
 
   private lastSeenCommandTime: number | undefined;
@@ -724,39 +841,74 @@ export class RoombaConnection extends EventEmitter {
     return buildRoombaStatus(this.latestState, this.config);
   }
 
+  private getDesiredPollingInterval(status: RoombaStatus): number {
+    return status.running || status.docking ? this.activeRefreshMs : this.idleRefreshMs;
+  }
+
   private startPolling(): void {
     this.stopPolling();
-    const status = this.getStatus();
-    const interval = status.running || status.docking ? this.activeRefreshMs : this.idleRefreshMs;
+    const interval = this.getDesiredPollingInterval(this.getStatus());
+    this.currentRefreshIntervalMs = interval;
     this.refreshTimer = setInterval(() => {
-      this.refreshState();
+      void this.refreshState();
     }, interval);
   }
 
   private stopPolling(): void {
+    this.currentRefreshIntervalMs = 0;
+    this.refreshQueue.clear();
     if (this.refreshTimer) {
       clearInterval(this.refreshTimer);
       this.refreshTimer = null;
     }
+    if (this.postCommandRefreshTimer) {
+      clearTimeout(this.postCommandRefreshTimer);
+      this.postCommandRefreshTimer = null;
+    }
   }
 
-  private async refreshState(): Promise<void> {
-    if (!this.robot || !this.connected) return;
-    try {
-      const state = await this.robot.getRobotState(['batPct', 'bin', 'cleanMissionStatus', 'tankLvl']);
-      this.mergeState(state);
-      this.emit('stateUpdate', this.getStatus());
-
-      // Adjust polling rate based on activity
-      const status = this.getStatus();
-      const desiredInterval = status.running || status.docking ? this.activeRefreshMs : this.idleRefreshMs;
-      if (this.refreshTimer) {
-        this.stopPolling();
-        this.refreshTimer = setInterval(() => this.refreshState(), desiredInterval);
-      }
-    } catch (err) {
-      this.log.debug(`Failed to refresh state for ${this.config.blid}: ${err}`);
+  /**
+   * Schedule a one-shot state poll shortly after dispatching a command so
+   * Matter attributes converge promptly without blocking the command handler.
+   */
+  requestRefresh(delayMs = 1500): void {
+    if (!this.connected) return;
+    if (this.postCommandRefreshTimer) {
+      clearTimeout(this.postCommandRefreshTimer);
     }
+    this.postCommandRefreshTimer = setTimeout(() => {
+      this.postCommandRefreshTimer = null;
+      void this.refreshState();
+    }, delayMs);
+  }
+
+  private refreshState(): Promise<void> {
+    if (!this.robot || !this.connected) return Promise.resolve();
+    if (this.refreshQueue.pending + this.refreshQueue.size > 0) {
+      return this.refreshQueue.onIdle();
+    }
+
+    return this.refreshQueue
+      .add(async () => {
+        if (!this.robot || !this.connected) return;
+        const state = await this.robot.getRobotState(['batPct', 'bin', 'cleanMissionStatus', 'tankLvl']);
+        if (!this.connected) return;
+        const update = this.mergeState(state);
+        this.publishUpdate(update);
+
+        // Adjust polling rate only when the activity cadence actually shifts.
+        const desiredInterval = this.getDesiredPollingInterval(update.status);
+        if (this.refreshTimer && desiredInterval !== this.currentRefreshIntervalMs) {
+          clearInterval(this.refreshTimer);
+          this.currentRefreshIntervalMs = desiredInterval;
+          this.refreshTimer = setInterval(() => {
+            void this.refreshState();
+          }, desiredInterval);
+        }
+      })
+      .catch((err) => {
+        this.log.debug(`Failed to refresh state for ${this.config.blid}: ${err}`);
+      });
   }
 
   /**
@@ -776,14 +928,9 @@ export class RoombaConnection extends EventEmitter {
       throw new Error('Not connected');
     }
     if (!this.latestState.sku && !this.latestState.softwareVer) {
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, timeoutMs);
-        const once = () => {
-          clearTimeout(timer);
-          resolve();
-        };
-        this.once('stateUpdate', once);
-      });
+      for await (const _ of this.watchUpdates(AbortSignal.timeout(timeoutMs))) {
+        break;
+      }
     }
 
     // Explicitly request the wireless config block. This is a separate MQTT
@@ -902,8 +1049,7 @@ export class RoombaConnection extends EventEmitter {
     this.stopPolling();
     this.teardownRobot();
     this.connected = false;
-    // Intentionally do not emit 'disconnected' on explicit disconnect.
-    this.disconnectEmitted = true;
+    this.closeWatchers();
   }
 
   isConnected(): boolean {

@@ -8,21 +8,16 @@ import {
   type PlatformMatterbridge,
 } from 'matterbridge';
 import type { AnsiLogger } from 'matterbridge/logger';
-import { RoombaConnection, type DiscoveredMap, type RoombaDeviceConfig } from './roombaConnection.js';
+import {
+  RoombaConnection,
+  type DiscoveredMap,
+  type RoombaDeviceConfig,
+  type RoomsInMissionUpdate,
+} from './roombaConnection.js';
 import { RoombaDevice } from './roombaDevice.js';
 import { getRoombaCloudCredentials, RoombaCloudError } from './roombaCloud.js';
 import { discoverRoombas, type DiscoveredRobot } from './discovery.js';
-import { toAreaId, withTimeout } from './utils.js';
-
-interface RoomsInMissionPayload {
-  pmapId: string;
-  userPmapvId?: string;
-  command?: string;
-  selectAll: boolean;
-  regions: Array<{ regionId: string; type: string; params?: Record<string, unknown> }>;
-  newRegionIds: string[];
-  time?: number;
-}
+import { sleepWithAbort, toAreaId, withTimeout } from './utils.js';
 
 interface CloudCredentials {
   /** iRobot account email. */
@@ -54,10 +49,9 @@ interface RoombaPlatformConfig extends PlatformConfig {
 export class RoombaMatterbridgePlatform extends MatterbridgeDynamicPlatform {
   private readonly connections: Map<string, RoombaConnection> = new Map();
   private readonly roombaDevices: Map<string, RoombaDevice> = new Map();
+  private readonly deviceConfigs: Map<string, RoombaDeviceConfig> = new Map();
   private readonly platformConfig: RoombaPlatformConfig;
-  private reconnectTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
-  private reconnectAttempts: Map<string, number> = new Map();
-  private shuttingDown = false;
+  private readonly shutdownController = new AbortController();
 
   constructor(matterbridge: PlatformMatterbridge, log: AnsiLogger, config: PlatformConfig) {
     super(matterbridge, log, config);
@@ -328,6 +322,7 @@ export class RoombaMatterbridgePlatform extends MatterbridgeDynamicPlatform {
       deviceConfig.useExtendedBasicInformation ?? false,
     );
     this.roombaDevices.set(blid, roombaDevice);
+    this.deviceConfigs.set(blid, deviceConfig);
     this.log.info(
       `[${deviceConfig.name ?? blid}] Exposing robot in ${serverMode ? 'server (standalone Matter device)' : 'bridged (under Matterbridge aggregator)'} mode`,
     );
@@ -347,14 +342,6 @@ export class RoombaMatterbridgePlatform extends MatterbridgeDynamicPlatform {
     // with the robot's real firmware now that the server is up.
     await roombaDevice.overrideRootNodeIdentity();
 
-    // Set up reconnection handler + reachable flag tracking so the Matter
-    // controller's "No Response" tile lights up when the robot drops off.
-    connection.on('disconnected', () => {
-      this.log.warn(`Roomba ${blid} disconnected, will attempt reconnection...`);
-      roombaDevice.setReachable(false);
-      this.scheduleReconnect(blid, deviceConfig);
-    });
-
     // Discovery mode: log copy-paste-ready rooms config whenever a new region is seen.
     if (deviceConfig.discoverRooms) {
       const label = deviceConfig.name ?? blid;
@@ -363,17 +350,11 @@ export class RoombaMatterbridgePlatform extends MatterbridgeDynamicPlatform {
           `Clean rooms ONE AT A TIME from the iRobot app — each mission will be logged ` +
           `with its region id and timestamp so you can tell which room is which.`,
       );
-      connection.on('roomsInMission', (mission: RoomsInMissionPayload) => {
-        this.logMission(label, mission);
-      });
-      connection.on('roomsDiscovered', (maps: DiscoveredMap[]) => {
-        this.logDiscoveredRooms(label, maps);
-      });
     }
   }
 
   /** Log a single mission as it arrives so users can correlate id -> physical room. */
-  private logMission(deviceLabel: string, mission: RoomsInMissionPayload): void {
+  private logMission(deviceLabel: string, mission: RoomsInMissionUpdate): void {
     const ids = mission.regions.map((r) => `${r.regionId}${r.type !== 'rid' ? `(${r.type})` : ''}`).join(', ');
     const newSuffix = mission.newRegionIds.length > 0 ? ` (NEW: ${mission.newRegionIds.join(', ')})` : '';
     const ts = mission.time ? new Date(mission.time * 1000).toLocaleTimeString() : 'unknown';
@@ -422,11 +403,12 @@ export class RoombaMatterbridgePlatform extends MatterbridgeDynamicPlatform {
     // Connection may already have been established during onStart for identity pre-fetch;
     // if so, we just reuse it. Otherwise, attempt to (re)connect.
     for (const [blid, connection] of this.connections) {
+      const device = this.roombaDevices.get(blid);
+      const config = this.deviceConfigs.get(blid);
       try {
         if (!connection.isConnected()) {
           await connection.connect();
         }
-        const device = this.roombaDevices.get(blid);
         if (device) {
           device.markActive();
           device.initializeState();
@@ -435,10 +417,9 @@ export class RoombaMatterbridgePlatform extends MatterbridgeDynamicPlatform {
         this.log.info(`Roomba ${blid} connected and configured`);
       } catch (err) {
         this.log.error(`Failed to connect to Roomba ${blid}: ${err}`);
-        const config = this.platformConfig.devices?.find((d) => d.blid === blid);
-        if (config) {
-          this.scheduleReconnect(blid, config);
-        }
+      }
+      if (device && config) {
+        void this.runRobotSupervisor(blid, config, connection, device, this.shutdownController.signal);
       }
     }
   }
@@ -636,14 +617,11 @@ export class RoombaMatterbridgePlatform extends MatterbridgeDynamicPlatform {
 
   override async onShutdown(reason?: string): Promise<void> {
     this.log.info(`Shutting down Roomba plugin (reason: ${reason ?? 'unknown'})`);
-    this.shuttingDown = true;
+    this.shutdownController.abort(new Error(`Platform shutdown (${reason ?? 'unknown'})`));
 
-    // Clear all reconnect timers
-    for (const timer of this.reconnectTimers.values()) {
-      clearTimeout(timer);
+    for (const device of this.roombaDevices.values()) {
+      device.dispose();
     }
-    this.reconnectTimers.clear();
-    this.reconnectAttempts.clear();
 
     // Disconnect all robots
     for (const [blid, connection] of this.connections) {
@@ -652,49 +630,57 @@ export class RoombaMatterbridgePlatform extends MatterbridgeDynamicPlatform {
     }
     this.connections.clear();
     this.roombaDevices.clear();
+    this.deviceConfigs.clear();
   }
 
-  private scheduleReconnect(blid: string, config: RoombaDeviceConfig): void {
-    if (this.shuttingDown) return;
-    // Don't schedule if already pending
-    if (this.reconnectTimers.has(blid)) return;
+  /**
+   * Single linear async lifecycle loop per robot: consumes coalesced updates
+   * from `connection.watchUpdates(signal)`, pushes Matter state + discovery logs,
+   * and handles exponential-backoff reconnection until `signal` aborts.
+   */
+  private async runRobotSupervisor(
+    blid: string,
+    config: RoombaDeviceConfig,
+    connection: RoombaConnection,
+    device: RoombaDevice,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const label = config.name ?? blid;
+    let attempts = 0;
 
-    // Exponential backoff: 30s, 60s, 120s, 240s, capped at 600s
-    const attempts = (this.reconnectAttempts.get(blid) ?? 0) + 1;
-    this.reconnectAttempts.set(blid, attempts);
-    const delayMs = Math.min(30_000 * 2 ** (attempts - 1), 600_000);
-    this.log.info(`Scheduling reconnect #${attempts} for Roomba ${blid} in ${Math.round(delayMs / 1000)}s`);
-
-    const timer = setTimeout(async () => {
-      this.reconnectTimers.delete(blid);
-      if (this.shuttingDown) return;
-      this.log.info(`Attempting to reconnect to Roomba ${blid}...`);
-
-      const connection = this.connections.get(blid);
-      if (connection) {
+    while (!signal.aborted) {
+      if (!connection.isConnected()) {
+        attempts++;
+        const delayMs = Math.min(30_000 * 2 ** (attempts - 1), 600_000);
+        this.log.info(`Scheduling reconnect #${attempts} for Roomba ${blid} in ${Math.round(delayMs / 1000)}s`);
         try {
+          await sleepWithAbort(delayMs, signal);
+          this.log.info(`Attempting to reconnect to Roomba ${blid}...`);
           await connection.connect();
-          const device = this.roombaDevices.get(blid);
-          if (device) {
-            // markActive is idempotent. Call it here too because onConfigure's initial
-            // connect may have failed (robot offline during plugin restart), leaving
-            // endpointActive=false. Without this, every updateMatterState after a
-            // recovery reconnect is a silent no-op and Apple Home keeps showing the
-            // stale initial values.
-            device.markActive();
-            device.initializeState();
-            device.setReachable(true);
-          }
-          this.reconnectAttempts.delete(blid);
+          device.markActive();
+          device.initializeState();
+          device.setReachable(true);
+          attempts = 0;
           this.log.info(`Reconnected to Roomba ${blid}`);
         } catch (err) {
+          if (signal.aborted) return;
           this.log.warn(`Reconnect failed for ${blid}: ${err}`);
-          this.scheduleReconnect(blid, config);
+          continue;
         }
       }
-    }, delayMs);
 
-    this.reconnectTimers.set(blid, timer);
+      for await (const update of connection.watchUpdates(signal)) {
+        device.applyRoombaUpdate(update);
+        if (config.discoverRooms) {
+          if (update.roomsInMission) this.logMission(label, update.roomsInMission);
+          if (update.roomsDiscovered) this.logDiscoveredRooms(label, update.roomsDiscovered);
+        }
+      }
+
+      if (signal.aborted) return;
+      this.log.warn(`Roomba ${blid} disconnected, will attempt reconnection...`);
+      device.setReachable(false);
+    }
   }
 }
 
