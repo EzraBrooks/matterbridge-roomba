@@ -100,17 +100,34 @@ import {
   RUN_MODE_IDLE,
   RUN_MODE_CLEANING,
   RUN_MODE_MAPPING,
-  CLEAN_MODE_VACUUM,
-  CLEAN_MODE_MOP,
-  CLEAN_MODE_VACUUM_THEN_MOP,
-  CLEAN_MODE_DEEP_CLEAN,
-  CLEAN_MODE_MAX,
-  CLEAN_MODE_QUICK,
   statusToRunMode,
   statusToOperationalState,
   errorCodeToMatterError,
   batteryToChargeLevel,
 } from './stateMapping.js';
+import {
+  buildSupportedCleanModes,
+  matterModeToPreset,
+  planRoomClean,
+  preRunMopGuard,
+  validateCleanMode,
+  type CleanModeCapabilities,
+} from './roombaCleanMode.js';
+import {
+  advanceProgressEntries,
+  computeCurrentAreaProgress,
+  createMissionProgress,
+  finalizeProgressEntries,
+  formatProgressLog,
+  updateAreaProgress,
+  type MissionProgressEntry,
+} from './missionProgress.js';
+import {
+  applyRootNodeIdentityOverride,
+  parseHardwareVersion,
+  parseSoftwareVersion,
+  type RootNodeIdentityOverride,
+} from './rootNodeIdentity.js';
 
 // Run modes. `Mapping` triggers a training mission where the robot explores the
 // floor without actually cleaning — used to build/refine the persistent map.
@@ -120,113 +137,6 @@ const SUPPORTED_RUN_MODES: RvcRunMode.ModeOption[] = [
   { label: 'Cleaning', mode: RUN_MODE_CLEANING, modeTags: [{ value: RvcRunMode.ModeTag.Cleaning }] },
   { label: 'Mapping', mode: RUN_MODE_MAPPING, modeTags: [{ value: RvcRunMode.ModeTag.Mapping }] },
 ];
-
-/**
- * Build the `SupportedModes` list for RvcCleanMode based on the robot's family
- * classification. A Matter-spec-compliant implementation:
- *   - vacuum-only robots: [Vacuum]
- *   - mop-only robots (Braava m-series): [Mop]
- *   - swappable (j5/j6 with sold-separately mop reservoir): [Vacuum, Mop]
- *     Runtime gating rejects the mode that doesn't match the installed tool.
- *   - combo (j7/j9 Combo, auto-switching): [Vacuum, Mop, VacuumThenMop]
- *     Also expose DeepClean which maps to Roomba's two-pass carpet mode.
- *
- * We always include at least one entry (Matter conformance requires a non-empty
- * SupportedModes list). DeepClean is added across all vacuum-capable families
- * because `carpetBoost` is available on any Roomba with floor-type detection.
- */
-interface CleanModeCapabilities {
-  multiPass: boolean;
-  carpetBoost: boolean;
-}
-
-function buildSupportedCleanModes(
-  family: RoombaFamily,
-  caps: CleanModeCapabilities,
-): RvcCleanMode.ModeOption[] {
-  const modes: RvcCleanMode.ModeOption[] = [];
-  const addVacuum = family !== 'mop';
-  const addMop = family === 'mop' || family === 'swappable' || family === 'combo';
-  const addCombo = family === 'combo';
-
-  if (addVacuum) {
-    modes.push({
-      label: 'Vacuum',
-      mode: CLEAN_MODE_VACUUM,
-      modeTags: [
-        { value: RvcCleanMode.ModeTag.Vacuum },
-        { value: RvcCleanMode.ModeTag.Auto },
-      ],
-    });
-    // Quick (single pass) — gated on the robot supporting pass selection. A
-    // 600-series without multi-pass would silently ignore the preference write,
-    // so we just don't offer the mode.
-    if (caps.multiPass) {
-      modes.push({
-        label: 'Quick',
-        mode: CLEAN_MODE_QUICK,
-        modeTags: [
-          { value: RvcCleanMode.ModeTag.Vacuum },
-          { value: RvcCleanMode.ModeTag.Quick },
-          { value: RvcCleanMode.ModeTag.LowEnergy },
-        ],
-      });
-    }
-    // Max Power (performance boost) — gated on carpet boost support.
-    if (caps.carpetBoost) {
-      modes.push({
-        label: 'Max Power',
-        mode: CLEAN_MODE_MAX,
-        modeTags: [
-          { value: RvcCleanMode.ModeTag.Vacuum },
-          { value: RvcCleanMode.ModeTag.Max },
-        ],
-      });
-    }
-    // Deep Clean (two-pass + carpet boost) — needs BOTH caps.
-    if (caps.multiPass && caps.carpetBoost) {
-      modes.push({
-        label: 'Deep Clean',
-        mode: CLEAN_MODE_DEEP_CLEAN,
-        modeTags: [
-          { value: RvcCleanMode.ModeTag.Vacuum },
-          { value: RvcCleanMode.ModeTag.DeepClean },
-        ],
-      });
-    }
-  }
-  if (addMop) {
-    modes.push({
-      label: 'Mop',
-      mode: CLEAN_MODE_MOP,
-      modeTags: [{ value: RvcCleanMode.ModeTag.Mop }],
-    });
-  }
-  if (addCombo) {
-    modes.push({
-      label: 'Vacuum then Mop',
-      mode: CLEAN_MODE_VACUUM_THEN_MOP,
-      // Matter's VacuumThenMop tag is the semantic one; carry Vacuum+Mop too so
-      // older controllers that only look at primary tags still understand it.
-      modeTags: [
-        { value: RvcCleanMode.ModeTag.VacuumThenMop },
-        { value: RvcCleanMode.ModeTag.Vacuum },
-        { value: RvcCleanMode.ModeTag.Mop },
-      ],
-    });
-  }
-
-  // Safety net — every family must contribute at least one mode for Matter
-  // conformance. 'unknown' falls through to plain Vacuum.
-  if (modes.length === 0) {
-    modes.push({
-      label: 'Vacuum',
-      mode: CLEAN_MODE_VACUUM,
-      modeTags: [{ value: RvcCleanMode.ModeTag.Vacuum }],
-    });
-  }
-  return modes;
-}
 
 // Operational states.
 // NOTE: `operationalStateLabel` is only allowed for manufacturer-specific IDs (128-191),
@@ -258,7 +168,7 @@ export class RoombaDevice {
    *   - Skipped: iRobot-app "Skip this room" fired, mission errored partway
    *     through, or user cancelled while the area was pending.
    */
-  private missionProgress: Array<{ areaId: number; status: ServiceArea.OperationalStatus }> = [];
+  private missionProgress: MissionProgressEntry[] = [];
   private endpointActive = false;
   private readonly deviceName: string;
   private readonly serialNumber: string;
@@ -457,302 +367,22 @@ export class RoombaDevice {
     }
   }
 
-  private pendingRootOverride?: {
-    vendorName: string;
-    productName: string;
-    softwareVersion: number;
-    softwareVersionString: string;
-    hardwareVersion: number;
-    hardwareVersionString: string;
-    partNumber?: string;
-    productLabel?: string;
-    serialNumber?: string;
-    robotMac?: string;
-    robotSsid?: string;
-  };
+  private pendingRootOverride?: RootNodeIdentityOverride;
 
-  /**
-   * In server mode each device has its own Matter server node (root endpoint 0).
-   * Matterbridge unconditionally stamps its own `softwareVersion`/`hardwareVersion`
-   * into that root node's BasicInformation when creating the server, so users see
-   * "Matterbridge 3.7.4" instead of the robot's firmware. We work around this by
-   * writing the correct values back to the root node AFTER registration.
-   *
-   * These attributes are declared Fixed in the Matter spec, meaning a REMOTE
-   * controller cannot write them — but the server itself can populate them at any
-   * time before clients subscribe. matter.js's internal `set()` API respects that.
-   */
   async overrideRootNodeIdentity(): Promise<void> {
     if (!this.serverMode || !this.pendingRootOverride) return;
-    if (this.disableRootCustomizations) {
-      this.log.info(
-        `[${this.deviceName}] disableRootCustomizations=true — skipping all root-node ` +
-          `BasicInformation/NetworkCommissioning/GeneralDiagnostics customizations. ` +
-          `Apple Home should see the matterbridge defaults (firmware 3.x, hardware kernel string, ` +
-          `bridge MAC, no SSID). Use this to bisect iOS connectivity regressions.`,
-      );
-      return;
-    }
-    // `serverNode` is attached by matterbridge in createDeviceServerNode — it's a
-    // matter.js ServerNode whose endpoint-0 `basicInformation` we need to patch.
-    const serverNode = (this.device as unknown as { serverNode?: {
-      set: (state: unknown) => Promise<void>;
-      behaviors?: { require: (type: unknown, init: unknown) => void; has?: (type: unknown) => boolean };
-    } }).serverNode;
-    if (!serverNode || typeof serverNode.set !== 'function') {
-      this.log.debug(`Server node not available yet for ${this.deviceName} — skipping root identity override`);
-      return;
-    }
-
-    // Build the basicInformation patch. `partNumber` / `productLabel` /
-    // `serialNumber` are optional-fixed in Matter §11.1.5 — Google Home and
-    // HA's "Matter Info" pane both pull `hardwareVersionString` for the
-    // "Hardware version" row, but HA surfaces `partNumber` and `serialNumber`
-    // in the attribute list too, and some third-party controllers use
-    // `productLabel` as a fallback display name.
-    const basicInformation: Record<string, unknown> = {
-      vendorName: this.pendingRootOverride.vendorName.slice(0, 32),
-      productName: this.pendingRootOverride.productName.slice(0, 32),
-      softwareVersion: this.pendingRootOverride.softwareVersion,
-      softwareVersionString: this.pendingRootOverride.softwareVersionString.slice(0, 64),
-      hardwareVersion: this.pendingRootOverride.hardwareVersion,
-      hardwareVersionString: this.pendingRootOverride.hardwareVersionString.slice(0, 64),
-    };
-    // Extended fields (partNumber, productLabel, serialNumber) gated behind a
-    // separate flag — Apple may be strict about writing Fixed-conformance
-    // attributes on an already-commissioned device, and these are the
-    // v1.7.0 additions on top of the v1.6.0 baseline that's known to work.
-    if (this.useExtendedBasicInformation) {
-      if (this.pendingRootOverride.partNumber) basicInformation.partNumber = this.pendingRootOverride.partNumber.slice(0, 32);
-      if (this.pendingRootOverride.productLabel) basicInformation.productLabel = this.pendingRootOverride.productLabel.slice(0, 64);
-      if (this.pendingRootOverride.serialNumber) basicInformation.serialNumber = this.pendingRootOverride.serialNumber.slice(0, 32);
-    }
-
-    try {
-      await serverNode.set({ basicInformation });
-      this.log.info(
-        `Root node identity overridden for ${this.deviceName}: ` +
-          `vendorName=${this.pendingRootOverride.vendorName} ` +
-          `productName=${this.pendingRootOverride.productName} ` +
-          `softwareVersionString=${this.pendingRootOverride.softwareVersionString}` +
-          (this.useExtendedBasicInformation && this.pendingRootOverride.partNumber ? ` partNumber=${this.pendingRootOverride.partNumber}` : '') +
-          (this.useExtendedBasicInformation && this.pendingRootOverride.serialNumber ? ` serialNumber=${this.pendingRootOverride.serialNumber}` : '') +
-          (!this.useExtendedBasicInformation ? ' (extended fields disabled)' : ''),
-      );
-    } catch (err) {
-      this.log.warn(`Failed to override root node identity for ${this.deviceName}: ${err}`);
-    }
-
-    // Opt-out path: skip the NetworkCommissioning + GeneralDiagnostics
-    // overrides entirely. Apple Home's Home hub on some iOS builds gets
-    // stuck in "Updating…" after these clusters are added to an
-    // already-commissioned device — the added schema triggers a re-read
-    // that Apple doesn't gracefully recover from. Other controllers
-    // (Google Home, HA) tolerate it. Default ON; flip off to fall back
-    // to pre-v1.7 display (host's network shown in Matter Info).
-    if (!this.exposeRobotNetworkInfo) {
-      this.log.info(
-        `Robot network-info override disabled for ${this.deviceName} (` +
-          `exposeRobotNetworkInfo=false). HA/Google Home will show the bridge's ` +
-          `network info instead of the vacuum's. Toggle this back on after Apple ` +
-          `Home is happy again.`,
-      );
-      return;
-    }
-
-    // Best-effort NetworkCommissioning attach on root — carries the ROBOT's
-    // SSID in Networks[0] so it appears in HA's "Matter Info" pane and
-    // Google Home device details.
-    //
-    // Matterbridge may have already started the server node by the time we
-    // reach here; if so, `behaviors.require` may be a no-op. Logged at debug
-    // so silent failure is findable but doesn't scare anyone.
-    if (this.pendingRootOverride.robotSsid) {
-      await this.attachWifiNetworkCommissioning(
-        serverNode,
-        this.pendingRootOverride.robotSsid,
-      );
-    }
-
-    // GeneralDiagnostics.NetworkInterfaces override — OPT-IN ONLY.
-    // Faking the NetworkInterfaces entry with the Roomba's MAC + empty
-    // IP lists causes Apple Home (iOS) to get stuck in "Updating…" after
-    // network transitions — likely a reachability-integrity check using
-    // the MAC. Spec (§11.11.6.7) says NetworkInterfaces is diagnostic-only,
-    // but Apple treats it as authoritative for routing heuristics.
-    // Default: off. Enable via `overrideRobotNetworkInterfaces: true` to
-    // experiment — be prepared to re-pair Apple devices after toggling.
-    if (
-      this.overrideRobotNetworkInterfaces &&
-      (this.pendingRootOverride.robotMac || this.pendingRootOverride.robotSsid)
-    ) {
-      this.scheduleGeneralDiagnosticsOverride(serverNode);
-    }
-  }
-
-  /**
-   * Write a synthetic `GeneralDiagnostics.NetworkInterfaces` entry reflecting
-   * the Roomba's own MAC / IP / WiFi state. Scheduled to run ~2s after the
-   * initial override so matter.js's own `#updateNetworkList` (triggered on
-   * `lifecycle.online`) has already written the host's NICs — our write
-   * then supersedes it. Without the delay we lose the race.
-   */
-  private scheduleGeneralDiagnosticsOverride(serverNode: {
-    set: (state: unknown) => Promise<void>;
-  }): void {
-    const robotMac = this.pendingRootOverride?.robotMac;
-    setTimeout(async () => {
-      try {
-        // hardwareAddress expects raw bytes. Accept colon- or dash-separated
-        // hex; fall back to a placeholder when MAC isn't known (the robot's
-        // MQTT state may not have reported it by now on older firmware).
-        const macHex = (robotMac ?? '00:00:00:00:00:00').replace(/[^0-9a-fA-F]/g, '');
-        const macBytes = Buffer.from(macHex, 'hex');
-        const syntheticInterface = {
-          name: 'wlan0',
-          isOperational: true,
-          offPremiseServicesReachableIPv4: null,
-          offPremiseServicesReachableIPv6: null,
-          hardwareAddress: macBytes,
-          // We don't have the Roomba's IPs pre-populated on pendingRootOverride
-          // (they're on the RoomaInfo.network namespace which the device
-          // doesn't carry). Empty lists are valid; the important fix is the
-          // `type` + MAC. matter.js treats these as "device did not choose to
-          // report IPs per-interface" rather than "no IPs".
-          iPv4Addresses: [],
-          iPv6Addresses: [],
-          type: 1, // GeneralDiagnostics.InterfaceType.WiFi
-        };
-        await serverNode.set({
-          generalDiagnostics: { networkInterfaces: [syntheticInterface] },
-        });
-        this.log.info(
-          `Overrode GeneralDiagnostics.NetworkInterfaces with Roomba's own MAC ${robotMac ?? '(missing)'} ` +
-            `+ type=WiFi — HA's "Matter Info" will show WiFi + the robot's MAC instead of the bridge's.`,
-        );
-      } catch (err) {
-        this.log.debug(
-          `GeneralDiagnostics NetworkInterfaces override failed (${err}) — ` +
-            `HA will continue to show "Network type: Ethernet" + the bridge's MAC.`,
-        );
-      }
-    }, 2_000);
-  }
-
-  /**
-   * Attach a WiFi-featured NetworkCommissioning behavior to the root endpoint
-   * so HA / Google Home show the Roomba's Wi-Fi SSID and network type.
-   *
-   * Matter §11.9 mandates 5 commands when the WiFi feature is declared:
-   * `scanNetworks`, `addOrUpdateWiFiNetwork`, `removeNetwork`,
-   * `connectNetwork`, `reorderNetwork`. matter.js's default implementations
-   * throw "unimplemented exception" (the `ValidatedElements` warnings we
-   * saw) which makes Apple Home's Home hub stick in "Updating…".
-   *
-   * The Roomba's network is managed out-of-band via the iRobot app — there
-   * is no sensible way for Matter to (re)configure the vacuum's Wi-Fi, and
-   * letting it would be a terrible idea regardless (dorita980 exposes no
-   * setter for wireless config, so we couldn't act on the command anyway).
-   * But the spec DOES anticipate this case: each command has a
-   * `NetworkCommissioningStatus` enum with values for "device doesn't
-   * support the operation" (NetworkIdNotFound, OtherConnectionFailure,
-   * etc.). We override the 5 commands to return those statuses politely,
-   * which turns the cluster into a read-only informational surface — fully
-   * spec-compliant — and keeps the SSID visible in `Networks[0]`.
-   *
-   * Dynamic imports so the plugin still loads on matterbridge minors that
-   * happen to drop the modules.
-   */
-  private async attachWifiNetworkCommissioning(
-    serverNode: {
-      set: (state: unknown) => Promise<void>;
-      behaviors?: { require: (type: unknown, init: unknown) => void; has?: (type: unknown) => boolean };
-    },
-    ssid: string,
-  ): Promise<void> {
-    try {
-      const { NetworkCommissioningServer } = await import('matterbridge/matter/behaviors');
-      const { NetworkCommissioning } = await import('matterbridge/matter/clusters');
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const BaseWifiNC: any = (NetworkCommissioningServer as unknown as {
-        with: (...features: unknown[]) => unknown;
-      }).with(NetworkCommissioning.Feature.WiFiNetworkInterface);
-      const ssidBytes = Buffer.from(ssid.slice(0, 32), 'utf8');
-      const Status = NetworkCommissioning.NetworkCommissioningStatus;
-      const log = this.log;
-      const debugMsg = 'Roomba Wi-Fi is provisioned via the iRobot app; Matter has no setter';
-
-      // Subclass the feature-enabled base behavior and implement each
-      // required command. Returns are the matter.js response shapes for
-      // each command (see @matter/types/clusters/network-commissioning).
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const ReadOnlyWifiNC = class extends BaseWifiNC {
-        // spec: return a list of visible WiFi networks. We have no way to
-        // scan and no reason to; return Success + an empty result set. The
-        // client gets a well-formed response and decides accordingly.
-        async scanNetworks(): Promise<unknown> {
-          log.debug('NetworkCommissioning.scanNetworks invoked — returning empty scan result (read-only cluster)');
-          return {
-            networkingStatus: Status.Success,
-            debugText: debugMsg,
-            wiFiScanResults: [],
-            threadScanResults: [],
-          };
-        }
-        // spec: replace or add a network. We don't accept configuration —
-        // BoundsExceeded with maxNetworks=1 + the ssid already present is
-        // the closest semantic match ("collection full").
-        async addOrUpdateWiFiNetwork(): Promise<unknown> {
-          log.debug('NetworkCommissioning.addOrUpdateWiFiNetwork rejected — read-only cluster');
-          return { networkingStatus: Status.BoundsExceeded, debugText: debugMsg, networkIndex: 0 };
-        }
-        // spec: remove a configured network. We never have any removable
-        // networks — the one entry is device-managed.
-        async removeNetwork(): Promise<unknown> {
-          log.debug('NetworkCommissioning.removeNetwork rejected — read-only cluster');
-          return { networkingStatus: Status.NetworkIdNotFound, debugText: debugMsg, networkIndex: 0 };
-        }
-        // spec: initiate connection to a configured network. We're already
-        // connected (see Networks[0].connected=true) and have no control
-        // knob. OtherConnectionFailure tells the controller "I'm not doing
-        // that" without implying a transient issue.
-        async connectNetwork(): Promise<unknown> {
-          log.debug('NetworkCommissioning.connectNetwork rejected — read-only cluster');
-          return {
-            networkingStatus: Status.OtherConnectionFailure,
-            debugText: debugMsg,
-            errorValue: null,
-          };
-        }
-        // spec: reorder the network priority list. Single-entry list has
-        // no order to change.
-        async reorderNetwork(): Promise<unknown> {
-          log.debug('NetworkCommissioning.reorderNetwork rejected — read-only cluster');
-          return { networkingStatus: Status.NetworkIdNotFound, debugText: debugMsg, networkIndex: 0 };
-        }
-      };
-
-      serverNode.behaviors?.require(ReadOnlyWifiNC, {
-        maxNetworks: 1,
-        interfaceEnabled: true,
-        lastNetworkingStatus: Status.Success,
-        lastNetworkId: ssidBytes,
-        lastConnectErrorValue: null,
-        networks: [{ networkId: ssidBytes, connected: true }],
-        scanMaxTimeSeconds: 10,
-        connectMaxTimeSeconds: 30,
-        supportedWiFiBands: [NetworkCommissioning.WiFiBand['2G4']],
-      });
-      this.log.info(
-        `Attached NetworkCommissioning(WiFi, read-only) to root with SSID "${ssid}" — ` +
-          `commissioning commands return proper Matter statuses (no-op) per spec §11.9.`,
-      );
-    } catch (err) {
-      this.log.debug(
-        `NetworkCommissioning attach failed (${err}) — "Network type: Ethernet" ` +
-          `/ missing SSID in Matter Info will persist. See README known limitations.`,
-      );
-    }
+    await applyRootNodeIdentityOverride(
+      this.device,
+      this.pendingRootOverride,
+      {
+        deviceName: this.deviceName,
+        disableRootCustomizations: this.disableRootCustomizations,
+        useExtendedBasicInformation: this.useExtendedBasicInformation,
+        exposeRobotNetworkInfo: this.exposeRobotNetworkInfo,
+        overrideRobotNetworkInterfaces: this.overrideRobotNetworkInterfaces,
+      },
+      this.log,
+    );
   }
 
   private configureCommandHandlers(): void {
@@ -897,92 +527,12 @@ export class RoombaDevice {
     });
   }
 
-  /**
-   * Check whether the robot can currently perform the requested clean mode.
-   * Returns an InvalidInMode response struct when it can't (with human-readable
-   * `statusText` the controller surfaces to the user), or `null` when the mode
-   * is fine to proceed.
-   *
-   * Matter spec: ModeBase.ChangeToModeResponse statuses —
-   *   0 = Success, 1 = UnsupportedMode, 2 = GenericFailure, 3 = InvalidInMode.
-   * We use InvalidInMode (3) for tool-mismatch cases; the controller interprets
-   * that as "not possible right now" rather than "the device doesn't support it
-   * at all", which matches the semantics on a swappable robot.
-   */
   private validateCleanMode(newMode: number): { status: number; statusText: string } | null {
-    const tool = this.connection.getStatus().installedTool;
-    // Every vacuum-power preset (Vacuum / DeepClean / Max / Quick) requires the
-    // bin to be installed on a swappable robot.
-    const isVacuumMode =
-      newMode === CLEAN_MODE_VACUUM ||
-      newMode === CLEAN_MODE_DEEP_CLEAN ||
-      newMode === CLEAN_MODE_MAX ||
-      newMode === CLEAN_MODE_QUICK;
-    const isMopMode = newMode === CLEAN_MODE_MOP;
-    const isComboMode = newMode === CLEAN_MODE_VACUUM_THEN_MOP;
-
-    if (this.family === 'swappable') {
-      if (isMopMode && !tool.mopInstalled) {
-        return {
-          status: 3,
-          statusText: 'Swap in the mop reservoir first — the bin is currently installed.',
-        };
-      }
-      if (isVacuumMode && !tool.binInstalled) {
-        return {
-          status: 3,
-          statusText: 'Swap in the dust bin first — the mop reservoir is currently installed.',
-        };
-      }
-    }
-    if ((isMopMode || isComboMode) && this.family === 'combo' && tool.padFaulted) {
-      return { status: 3, statusText: 'Mop pad is missing or not detected. Reseat the pad.' };
-    }
-    // Combo & mop-only families accept mop modes unconditionally; the robot's
-    // own "pad missing" error will surface via OperationalError if the user
-    // starts cleaning without one.
-    return null;
+    return validateCleanMode(newMode, this.family, this.connection.getStatus().installedTool);
   }
 
-  /**
-   * For mop-involving clean modes (Mop, VacuumThenMop), sanity-check the
-   * robot's tank/pad state BEFORE we dispatch the command. Returns the Matter
-   * errorStateId + human-readable statusText when the mission would fail, or
-   * null when we're good to go. Vacuum-only modes always return null.
-   */
   private preRunMopGuard(mode: number): { errorStateId: number; statusText: string } | null {
-    const isMopMode = mode === CLEAN_MODE_MOP;
-    const isComboMode = mode === CLEAN_MODE_VACUUM_THEN_MOP;
-    if (!isMopMode && !isComboMode) return null;
-    const status = this.connection.getStatus();
-    const tool = status.installedTool;
-
-    // Swappable robots need the mop reservoir swapped in before a mop mission.
-    // Already enforced by validateCleanMode; double-check for combo/mop
-    // families below.
-    if (tool.padFaulted) {
-      return {
-        errorStateId: RvcOperationalState.ErrorState.MopCleaningPadMissing,
-        statusText: 'Mop cleaning pad is missing or unreadable. Reseat the pad before starting.',
-      };
-    }
-    // Combo / mop-only robots: tank must be present on the robot.
-    if ((this.family === 'combo' || this.family === 'mop') && tool.mopInstalled === false) {
-      return {
-        errorStateId: RvcOperationalState.ErrorState.WaterTankMissing,
-        statusText: 'Water tank is not installed. Attach the tank and retry.',
-      };
-    }
-    // Tank installed but empty. Only check when the robot has actually
-    // reported a non-zero level at some point this session (robotHasSeenTank
-    // gate) — without that, a vacuum-only robot would trip this every time.
-    if (this.robotHasSeenTank && status.tankLevel === 0) {
-      return {
-        errorStateId: RvcOperationalState.ErrorState.WaterTankEmpty,
-        statusText: 'Water tank is empty. Refill and retry.',
-      };
-    }
-    return null;
+    return preRunMopGuard(mode, this.family, this.connection.getStatus(), this.robotHasSeenTank);
   }
 
   /**
@@ -1057,71 +607,26 @@ export class RoombaDevice {
       `startCleaning: ${this.selectedAreas.length} area(s) selected: [${this.selectedAreas.join(', ')}]`,
     );
 
-    // Resolve Matter areaIds back to Roomba region metadata, and group by map
-    // so we can verify the mission doesn't cross maps (the robot can't physically
-    // clean rooms on two different pmaps in one mission — they're typically
-    // different floors).
-    const regions: Array<{ region_id: string; type: string }> = [];
-    const unmappedAreas: number[] = [];
-    const selectedMapIds = new Set<number | undefined>();
-    for (const areaId of this.selectedAreas) {
-      const room = this.rooms.find((r) => r.areaId === areaId);
-      if (!room || !room.regionId) {
-        unmappedAreas.push(areaId);
-        continue;
-      }
-      regions.push({ region_id: room.regionId, type: room.regionType ?? 'rid' });
-      selectedMapIds.add(room.mapId);
+    const plan = planRoomClean(
+      this.selectedAreas,
+      this.rooms,
+      this.maps,
+      this.pmapId,
+      this.userPmapvId,
+      this.deviceName,
+    );
+    if (plan.warning) {
+      this.log.warn(plan.warning);
     }
-
-    if (unmappedAreas.length > 0) {
-      this.log.warn(
-        `selectAreas referenced Matter areaId(s) [${unmappedAreas.join(', ')}] that have no regionId in config — ` +
-          `falling back to whole-home clean. Run discovery mode to capture regionIds and add them to rooms[].`,
-      );
-      this.setCurrentArea(null);
-      await this.connection.clean();
-      return;
-    }
-
-    // Cross-map check (multi-floor j9+/s9+): if the user picked rooms spanning
-    // two maps we can't satisfy both in one mission. Clean only the map the
-    // first selected room is on and log the skip.
-    if (selectedMapIds.size > 1) {
-      const firstMapId = this.rooms.find((r) => r.areaId === this.selectedAreas[0])?.mapId;
-      this.log.warn(
-        `selectAreas spans multiple maps ${Array.from(selectedMapIds).join(', ')}; ` +
-          `only cleaning rooms on map ${firstMapId}. Move the robot to each map for the remaining rooms separately.`,
-      );
-      // Filter regions down to the first map's rooms.
-      const filteredRegions = this.selectedAreas
-        .map((id) => this.rooms.find((r) => r.areaId === id))
-        .filter((r): r is RoombaRoomConfig => !!r && r.mapId === firstMapId && !!r.regionId)
-        .map((r) => ({ region_id: r.regionId!, type: r.regionType ?? 'rid' }));
-      regions.length = 0;
-      regions.push(...filteredRegions);
-    }
-
-    // Pick the pmapId/userPmapvId for this mission. Look up from the `maps`
-    // array if configured; else fall back to the device-level defaults.
-    const missionMapId = this.rooms.find((r) => r.areaId === this.selectedAreas[0])?.mapId;
-    const activeMap = missionMapId !== undefined ? this.maps.find((m) => m.mapId === missionMapId) : undefined;
-    const missionPmapId = activeMap?.pmapId ?? this.pmapId;
-    const missionUserPmapvId = activeMap?.userPmapvId ?? this.userPmapvId;
-
-    if (!missionPmapId) {
-      this.log.warn(
-        `selectAreas requested but no pmapId configured for ${this.deviceName} — falling back to whole-home clean. ` +
-          `Add the discovered pmapId/userPmapvId to your device config (or to the \`maps\` entry for multi-floor setups).`,
-      );
+    if (plan.kind === 'wholeHome') {
       this.setCurrentArea(null);
       await this.connection.clean();
       return;
     }
 
     this.log.info(
-      `Starting room-targeted clean on pmap ${missionPmapId} for ${regions.length} region(s): ` +
-        `${regions.map((r) => r.region_id).join(', ')}`,
+      `Starting room-targeted clean on pmap ${plan.pmapId} for ${plan.regions.length} region(s): ` +
+        `${plan.regions.map((r) => r.region_id).join(', ')}`,
     );
     // Snapshot the mission baseline. We cycle currentArea using sqft cleaned
     // (preferred: pauses with the robot during recharge/stuck events) and fall
@@ -1134,52 +639,29 @@ export class RoombaDevice {
     // Seed PROG: first area Operating, rest Pending. Flushed to Matter in
     // one write so subscribers see the whole mission picture at mission start.
     this.initMissionProgress(this.selectedAreas);
-    await this.connection.cleanRoom(missionPmapId, missionUserPmapvId, regions);
+    await this.connection.cleanRoom(plan.pmapId, plan.userPmapvId, plan.regions);
   }
 
-  /**
-   * While a multi-room mission is in progress, compute which area the robot is
-   * likely cleaning right now and update `currentArea`. Prefers `sqft` progress
-   * (Roomba's own cumulative-cleaned measure, pauses during recharge) over
-   * wall-clock elapsed time. Fallback kicks in for firmware that doesn't emit
-   * `sqft` or when sqft hasn't incremented yet.
-   */
   private advanceCurrentAreaFromProgress(status: RoombaStatus): void {
-    if (this.selectedAreas.length <= 1) return;
-
-    const totalRooms = this.selectedAreas.length;
-    let indexRaw: number;
-    let signal: string;
-
-    const sqftDelta = Math.max(0, status.missionSqft - (this.missionStartSqft ?? 0));
-    if (sqftDelta > 0) {
-      // sqft-driven: advance every `roomCleanSqft` of cleaned area.
-      indexRaw = Math.floor(sqftDelta / this.roomCleanSqft);
-      signal = `sqft=${sqftDelta.toFixed(0)} (threshold ${this.roomCleanSqft}/room)`;
-    } else if (this.missionStartMs !== undefined) {
-      // Time-driven fallback.
-      const elapsedMs = Date.now() - this.missionStartMs;
-      indexRaw = Math.floor(elapsedMs / this.roomCleanDurationMs);
-      signal = `elapsed=${Math.round(elapsedMs / 60000)}min`;
-    } else {
-      return;
-    }
-
-    // Ratchet: never regress past the highest index we've reached this mission.
-    // Skip commands (handled separately) bump missionMaxIndex directly; the
-    // time-based estimate below it is just a safety net that catches up if no
-    // skip was issued.
-    const index = Math.min(Math.max(indexRaw, this.missionMaxIndex), totalRooms - 1);
-    if (index > this.missionMaxIndex) this.missionMaxIndex = index;
-    const targetArea = this.selectedAreas[index];
-    if (targetArea !== this.lastPushed.currentArea) {
+    const step = computeCurrentAreaProgress(
+      status,
+      this.selectedAreas,
+      this.missionStartSqft,
+      this.missionStartMs,
+      this.roomCleanSqft,
+      this.roomCleanDurationMs,
+      this.missionMaxIndex,
+    );
+    if (!step) return;
+    if (step.index > this.missionMaxIndex) this.missionMaxIndex = step.index;
+    if (step.targetArea !== this.lastPushed.currentArea) {
       this.log.info(
-        `Advancing currentArea to ${targetArea} (room ${index + 1}/${totalRooms}, ${signal})`,
+        `Advancing currentArea to ${step.targetArea} (room ${step.index + 1}/${this.selectedAreas.length}, ${step.signal})`,
       );
-      this.setCurrentArea(targetArea);
+      this.setCurrentArea(step.targetArea);
       // PROG: flip rooms before `targetArea` to Completed, `targetArea` to
       // Operating. Preserves any Skipped markers the app-skip handler set.
-      this.advanceProgressTo(targetArea);
+      this.advanceProgressTo(step.targetArea);
     }
   }
 
@@ -1200,110 +682,38 @@ export class RoombaDevice {
         estimatedTime: null,
       }));
       this.device.setAttribute('serviceArea', 'progress', value, this.log);
-      // Surface the current per-area status in the log so users can verify
-      // PROG at a glance without having to read the attribute from HA's
-      // developer tools. One-liner of "room N: Operating" etc.
       if (value.length > 0) {
-        const statusName = (s: ServiceArea.OperationalStatus): string =>
-          s === ServiceArea.OperationalStatus.Pending ? 'Pending'
-            : s === ServiceArea.OperationalStatus.Operating ? 'Operating'
-              : s === ServiceArea.OperationalStatus.Skipped ? 'Skipped'
-                : 'Completed';
-        this.log.info(
-          `PROG: ${value.map((p) => `area ${p.areaId}=${statusName(p.status)}`).join(', ')}`,
-        );
+        this.log.info(formatProgressLog(this.missionProgress));
       }
     } catch (err) {
       this.log.debug(`setAttribute serviceArea.progress failed: ${err}`);
     }
   }
 
-  /**
-   * Initialize the progress array when a mission starts. Every selected area
-   * gets `Pending` except the first, which is marked `Operating`.
-   */
   private initMissionProgress(areaIds: readonly number[]): void {
-    this.missionProgress = areaIds.map((areaId, i) => ({
-      areaId,
-      status: i === 0 ? ServiceArea.OperationalStatus.Operating : ServiceArea.OperationalStatus.Pending,
-    }));
+    this.missionProgress = createMissionProgress(areaIds);
     this.flushProgress();
   }
 
-  /**
-   * Mark a specific area's progress state. Idempotent; no-op if the entry
-   * already has the requested status.
-   */
   private setAreaProgress(areaId: number, status: ServiceArea.OperationalStatus): void {
-    const entry = this.missionProgress.find((p) => p.areaId === areaId);
-    if (!entry) return;
-    if (entry.status === status) return;
-    entry.status = status;
+    const res = updateAreaProgress(this.missionProgress, areaId, status);
+    if (!res.changed) return;
+    this.missionProgress = res.entries;
     this.flushProgress();
   }
 
-  /**
-   * Advance progress markers to reflect a `currentArea` transition:
-   *   - everything earlier in the selectedAreas list gets `Completed`
-   *     (Option A semantics — we trust the sqft heuristic that advanced us)
-   *   - the new current area gets `Operating`
-   *   - anything after stays whatever it already was (usually Pending)
-   */
   private advanceProgressTo(areaId: number): void {
-    let changed = false;
-    const targetIdx = this.selectedAreas.indexOf(areaId);
-    if (targetIdx === -1) return;
-    for (let i = 0; i < this.missionProgress.length; i++) {
-      const entry = this.missionProgress[i];
-      const entryIdx = this.selectedAreas.indexOf(entry.areaId);
-      if (entryIdx === -1) continue;
-      let desired = entry.status;
-      if (entryIdx < targetIdx) {
-        // Only mark Completed if not already terminal — preserves Skipped
-        // states that the iRobot-app-skip handler may have set.
-        if (entry.status === ServiceArea.OperationalStatus.Pending || entry.status === ServiceArea.OperationalStatus.Operating) {
-          desired = ServiceArea.OperationalStatus.Completed;
-        }
-      } else if (entryIdx === targetIdx) {
-        desired = ServiceArea.OperationalStatus.Operating;
-      }
-      if (desired !== entry.status) {
-        entry.status = desired;
-        changed = true;
-      }
-    }
-    if (changed) this.flushProgress();
+    const res = advanceProgressEntries(this.missionProgress, this.selectedAreas, areaId);
+    if (!res.changed) return;
+    this.missionProgress = res.entries;
+    this.flushProgress();
   }
 
-  /**
-   * Terminate the progress array at mission end. On a clean finish everything
-   * that isn't already Skipped becomes Completed. On error, whatever was
-   * Operating becomes Skipped (the mission ended before that area was done)
-   * and any Pending entries stay Pending (per spec — "not yet started").
-   */
   private finalizeMissionProgress(errored: boolean): void {
-    if (this.missionProgress.length === 0) return;
-    let changed = false;
-    for (const entry of this.missionProgress) {
-      if (errored) {
-        if (entry.status === ServiceArea.OperationalStatus.Operating) {
-          entry.status = ServiceArea.OperationalStatus.Skipped;
-          changed = true;
-        }
-      } else {
-        if (
-          entry.status === ServiceArea.OperationalStatus.Operating ||
-          entry.status === ServiceArea.OperationalStatus.Pending
-        ) {
-          entry.status = ServiceArea.OperationalStatus.Completed;
-          changed = true;
-        }
-      }
-    }
-    if (changed) this.flushProgress();
-    // Leave the array populated so the controller's UI keeps showing the
-    // last mission's outcome until a new mission starts. Next selectAreas
-    // will reinit.
+    const res = finalizeProgressEntries(this.missionProgress, errored);
+    if (!res.changed) return;
+    this.missionProgress = res.entries;
+    this.flushProgress();
   }
 
   /**
@@ -1597,55 +1007,4 @@ export class RoombaDevice {
     const status = this.connection.getStatus();
     this.updateMatterState(status);
   }
-}
-
-/**
- * Translate a Matter `RvcCleanMode` id to a Roomba cleaning preset. Returns
- * `null` for modes that don't correspond to a vacuum-power preset (e.g. Mop
- * modes — the Roomba picks suction automatically based on the installed tool).
- */
-function matterModeToPreset(mode: number): 'auto' | 'quick' | 'max' | 'deep' | null {
-  switch (mode) {
-    case CLEAN_MODE_VACUUM:
-      return 'auto';
-    case CLEAN_MODE_QUICK:
-      return 'quick';
-    case CLEAN_MODE_MAX:
-      return 'max';
-    case CLEAN_MODE_DEEP_CLEAN:
-      return 'deep';
-    default:
-      return null;
-  }
-}
-
-/**
- * Roomba reports firmware versions like "lewis+3.20.13.57". Extract the numeric portion
- * and pack it into a 32-bit integer Matter can store (major*10000 + minor*100 + patch).
- */
-function parseSoftwareVersion(ver: string): number {
-  const match = /(\d+)\.(\d+)\.(\d+)/.exec(ver);
-  if (!match) return 1;
-  const [, major, minor, patch] = match;
-  return Number(major) * 10000 + Number(minor) * 100 + Number(patch);
-}
-
-/**
- * Extract a numeric `hardwareVersion` from Roomba's hardware string. Matter
- * mandates this as a uint16 (spec §11.1.5.5 — max 65535), so we clamp
- * aggressively: Roomba SKUs like "j517020" would overflow if taken verbatim
- * (and a single set() with an oversized hardwareVersion rejects the entire
- * payload, silently undoing the BasicInformation override).
- *
- * Strategy: take the FIRST digit of the first letter-prefixed identifier
- * when we can (e.g. `j517020` → `5` for "j5 series"), otherwise clamp the
- * first digit run to 65535. Falls back to 1 when nothing parses.
- */
-function parseHardwareVersion(ver: string): number {
-  // Preferred: match a letter-prefixed SKU like `j5`, `s9`, `i7` → the digit.
-  const skuMatch = /[a-zA-Z](\d)/.exec(ver);
-  if (skuMatch) return Number(skuMatch[1]);
-  const digitsMatch = /(\d+)/.exec(ver);
-  if (!digitsMatch) return 1;
-  return Math.min(Number(digitsMatch[1]), 65535);
 }
