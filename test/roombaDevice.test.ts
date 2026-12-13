@@ -73,7 +73,9 @@ class MockRoombaConnection extends EventEmitter {
   clean = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
   train = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
   find = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+  applyCleaningPreset = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
   requestRefresh = vi.fn<(delayMs?: number) => void>();
+  isConnected = vi.fn(() => true);
 
   constructor(initialStatus: RoombaStatus) {
     super();
@@ -232,7 +234,7 @@ describe('RoombaDevice command handlers', () => {
     // Matterbridge synchronously transitions endpoint state on changeToMode acceptance.
     mockAttributes.set('rvcRunMode.currentMode', RUN_MODE_CLEANING);
     mockAttributes.set('rvcOperationalState.operationalState', RvcOperationalState.OperationalState.Running);
-    await flushMicrotasks();
+    await flushMicrotasks(20);
 
     expect(setAttributeCalls).toContainEqual({
       cluster: 'rvcOperationalState',
@@ -292,5 +294,110 @@ describe('RoombaDevice command handlers', () => {
 
     await vi.advanceTimersByTimeAsync(15_000);
     expect(conn.dock).not.toHaveBeenCalled();
+  });
+
+  it('fails loudly synchronously when disconnected or mop pre-flight fails', async () => {
+    const conn = new MockRoombaConnection(makeStatus({ docked: false, phase: 'stop', cycle: 'none' }));
+    conn.isConnected.mockReturnValue(false);
+    const dev = new RoombaDevice(conn as unknown as RoombaConnection, createSilentLogger(), 'serial-1', undefined, true);
+    dev.markActive();
+
+    expect(() => registeredHandlers.get('goHome')!({ request: {} })).toThrow(/not connected/);
+    expect(() => registeredHandlers.get('pause')!({ request: {} })).toThrow(/not connected/);
+    expect(() =>
+      registeredHandlers.get('RvcRunMode.changeToMode')!({ request: { newMode: RUN_MODE_CLEANING } }),
+    ).toThrow(/not connected/);
+
+    conn.isConnected.mockReturnValue(true);
+    conn.status = makeStatus({
+      installedTool: { binInstalled: true, mopInstalled: false, padFaulted: true },
+    });
+    const comboDev = new RoombaDevice(
+      conn as unknown as RoombaConnection,
+      createSilentLogger(),
+      'serial-2',
+      undefined,
+      true,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      'combo',
+    );
+    comboDev.markActive();
+    await registeredHandlers.get('RvcCleanMode.changeToMode')!({ request: { newMode: CLEAN_MODE_VACUUM_AND_MOP } });
+    expect(() =>
+      registeredHandlers.get('RvcRunMode.changeToMode')!({ request: { newMode: RUN_MODE_CLEANING } }),
+    ).toThrow(/Mop pad is missing/);
+
+    conn.status = makeStatus({
+      installedTool: { binInstalled: true, mopInstalled: false, padFaulted: false },
+    });
+    expect(() =>
+      registeredHandlers.get('RvcRunMode.changeToMode')!({ request: { newMode: RUN_MODE_CLEANING } }),
+    ).toThrow(/Water tank is not installed/);
+    expect(conn.clean).not.toHaveBeenCalled();
+  });
+
+  it('aborts superseded pause-wait on resume and fails loudly on goHome pause timeout', async () => {
+    vi.useFakeTimers();
+    const conn = new MockRoombaConnection(makeStatus({ running: true, phase: 'run', cycle: 'clean' }));
+    const dev = new RoombaDevice(conn as unknown as RoombaConnection, createSilentLogger(), 'serial-1', undefined, true);
+    dev.markActive();
+    dev.initializeState();
+    setAttributeCalls.length = 0;
+
+    // Start goHome, then supersede it with resume before pause completes waiting.
+    registeredHandlers.get('goHome')!({ request: {} });
+    await flushMicrotasks();
+    expect(conn.pause).toHaveBeenCalledTimes(1);
+
+    registeredHandlers.get('resume')!({ request: {} });
+    await flushMicrotasks();
+    expect(conn.resume).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(12_000);
+    expect(conn.dock).not.toHaveBeenCalled();
+
+    // Now test goHome timing out while robot stays stuck in running phase:
+    // dock() must NOT be called blindly, and state reconciles back to Running.
+    registeredHandlers.get('goHome')!({ request: {} });
+    await flushMicrotasks();
+    mockAttributes.set('rvcOperationalState.operationalState', RvcOperationalState.OperationalState.SeekingCharger);
+    setAttributeCalls.length = 0;
+
+    await vi.advanceTimersByTimeAsync(10_500);
+    await flushMicrotasks(20);
+    expect(conn.dock).not.toHaveBeenCalled();
+    expect(setAttributeCalls).toContainEqual({
+      cluster: 'rvcOperationalState',
+      attribute: 'operationalState',
+      value: RvcOperationalState.OperationalState.Running,
+    });
+  });
+
+  it('serializes duplicate goHome requests instead of silently dropping the second call', async () => {
+    const conn = new MockRoombaConnection(makeStatus({ paused: true, phase: 'stop', cycle: 'clean' }));
+    let resolveFirstDock!: () => void;
+    conn.dock.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveFirstDock = resolve;
+        }),
+    );
+    new RoombaDevice(conn as unknown as RoombaConnection, createSilentLogger(), 'serial-1', undefined, true);
+
+    registeredHandlers.get('goHome')!({ request: {} });
+    await flushMicrotasks(15);
+    expect(conn.dock).toHaveBeenCalledTimes(1);
+
+    // Second goHome arrives while first dock() promise is still in flight.
+    registeredHandlers.get('goHome')!({ request: {} });
+    await flushMicrotasks(15);
+    expect(conn.dock).toHaveBeenCalledTimes(1);
+
+    resolveFirstDock();
+    await flushMicrotasks(20);
+    expect(conn.dock).toHaveBeenCalledTimes(2);
   });
 });

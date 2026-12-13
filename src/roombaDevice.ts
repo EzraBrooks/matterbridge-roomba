@@ -6,6 +6,7 @@
 import { RoboticVacuumCleaner, MatterbridgeRvcOperationalStateServer } from 'matterbridge/devices';
 import { MatterbridgeServiceAreaServer } from 'matterbridge';
 import { RvcRunMode, RvcCleanMode, RvcOperationalState, ServiceArea } from 'matterbridge/matter/clusters';
+import PQueue from 'p-queue';
 import type { AnsiLogger } from 'matterbridge/logger';
 import type { RoombaConnection, RoombaInfo, RoombaStatus, RoombaRoomConfig, RoombaMapConfig } from './roombaConnection.js';
 import { buildSupportedAreas, buildSupportedMaps } from './serviceAreaBuilder.js';
@@ -758,7 +759,8 @@ export class RoombaDevice {
     // Identify: make the robot beep
     this.device.addCommandHandler('identify', () => {
       this.log.info(`Identify requested for ${this.connection.getDeviceName()}`);
-      this.runAsyncCommand('identify', () => this.connection.find());
+      this.assertReadyForCommand();
+      this.enqueueCommand('identify', () => this.connection.find());
     });
 
     // RvcRunMode: change run mode (start/stop cleaning).
@@ -774,12 +776,17 @@ export class RoombaDevice {
       const newMode = request.newMode;
       this.log.info(`RvcRunMode.changeToMode requested: ${newMode}`);
       if (newMode === RUN_MODE_CLEANING) {
+        this.assertReadyForCommand();
+        const status = this.connection.getStatus();
+        if (!status.paused) {
+          this.validateBeforeCleaning();
+        }
         this.setExpectedTransition('running', 8_000);
-        this.runAsyncCommand(
+        this.enqueueCommand(
           'changeToMode(Cleaning)',
           async () => {
-            const status = this.connection.getStatus();
-            if (status.paused) {
+            const latestStatus = this.connection.getStatus();
+            if (latestStatus.paused) {
               await this.connection.resume();
             } else {
               await this.startCleaning();
@@ -788,8 +795,9 @@ export class RoombaDevice {
           { refreshDelayMs: 1500, clearTransitionOnError: true },
         );
       } else if (newMode === RUN_MODE_MAPPING) {
+        this.assertReadyForCommand();
         this.setExpectedTransition('running', 8_000);
-        this.runAsyncCommand(
+        this.enqueueCommand(
           'changeToMode(Mapping)',
           async () => {
             this.log.info('Starting mapping / training run');
@@ -798,8 +806,9 @@ export class RoombaDevice {
           { refreshDelayMs: 1500, clearTransitionOnError: true },
         );
       } else if (newMode === RUN_MODE_IDLE) {
+        this.assertReadyForCommand();
         this.setExpectedTransition('docking', 12_000);
-        this.runAsyncCommand('changeToMode(Idle)', () => this.dispatchGoHome(), {
+        this.enqueueCommand('changeToMode(Idle)', (signal) => this.dispatchGoHome(signal), {
           refreshDelayMs: 1500,
           clearTransitionOnError: true,
         });
@@ -863,12 +872,13 @@ export class RoombaDevice {
     // — which covers the user-facing path today.
 
     // RvcOperationalState: pause, resume, goHome
-    // All command handlers return immediately so Matter Invoke transactions
-    // never block waiting for MQTT round-trips or settle timers.
+    // Synchronous pre-flight checks fail loudly inside the Matter transaction,
+    // while serialized MQTT dispatch runs on commandQueue so invokes stay non-blocking.
     this.device.addCommandHandler('pause', () => {
       this.log.info('Pause requested');
+      this.assertReadyForCommand();
       this.setExpectedTransition('paused', 8_000);
-      this.runAsyncCommand('pause', () => this.connection.pause(), {
+      this.enqueueCommand('pause', () => this.connection.pause(), {
         refreshDelayMs: 1500,
         clearTransitionOnError: true,
       });
@@ -876,8 +886,9 @@ export class RoombaDevice {
 
     this.device.addCommandHandler('resume', () => {
       this.log.info('Resume requested');
+      this.assertReadyForCommand();
       this.setExpectedTransition('running', 8_000);
-      this.runAsyncCommand('resume', () => this.connection.resume(), {
+      this.enqueueCommand('resume', () => this.connection.resume(), {
         refreshDelayMs: 1500,
         clearTransitionOnError: true,
       });
@@ -885,17 +896,18 @@ export class RoombaDevice {
 
     this.device.addCommandHandler('goHome', () => {
       this.log.info('Go home requested');
+      this.assertReadyForCommand();
       this.setExpectedTransition('docking', 12_000);
-      this.runAsyncCommand('goHome', () => this.dispatchGoHome(), {
+      this.enqueueCommand('goHome', (signal) => this.dispatchGoHome(signal), {
         refreshDelayMs: 1500,
         clearTransitionOnError: true,
       });
     });
   }
 
-  private goHomeInFlight = false;
+  private readonly commandQueue = new PQueue({ concurrency: 1 });
+  private commandAbort: AbortController | null = null;
   private destroyed = false;
-  private activeNotRunningCleanup: (() => void) | null = null;
   private expectedTransition: { target: 'running' | 'paused' | 'docking'; timer: ReturnType<typeof setTimeout> } | null =
     null;
 
@@ -908,17 +920,27 @@ export class RoombaDevice {
   };
 
   /**
-   * Cancel timers and detach connection listeners during platform shutdown.
+   * Cancel queued commands/timers and detach connection listeners during shutdown.
    */
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
     this.endpointActive = false;
     this.clearExpectedTransition();
-    this.activeNotRunningCleanup?.();
-    this.activeNotRunningCleanup = null;
+    this.commandAbort?.abort(new Error('Device destroyed'));
+    this.commandAbort = null;
+    this.commandQueue.clear();
     this.connection.off('stateUpdate', this.stateUpdateListener);
     this.connection.off('regionsSkipped', this.regionsSkippedListener);
+  }
+
+  private assertReadyForCommand(): void {
+    if (this.destroyed) {
+      throw new Error(`Roomba device ${this.deviceName} has been destroyed`);
+    }
+    if (!this.connection.isConnected()) {
+      throw new Error(`Roomba ${this.deviceName} is not connected`);
+    }
   }
 
   private setExpectedTransition(target: 'running' | 'paused' | 'docking', ttlMs: number): void {
@@ -961,100 +983,117 @@ export class RoombaDevice {
   }
 
   /**
-   * Run a device command outside the Matter Invoke transaction and optionally
-   * schedule a state refresh afterwards. Yields one microtask before running
-   * `fn` so synchronous pre-await writes don't contend on the active Invoke tx.
+   * Supersede any queued/waiting command and enqueue a serialized MQTT command
+   * via p-queue so commands run strictly one at a time without silently dropping
+   * user requests.
    */
-  private runAsyncCommand(
+  private enqueueCommand(
     label: string,
-    fn: () => Promise<void>,
+    fn: (signal: AbortSignal) => Promise<void>,
     options: { refreshDelayMs?: number; clearTransitionOnError?: boolean } = {},
   ): void {
-    void (async () => {
-      await Promise.resolve();
-      if (this.destroyed) return;
-      try {
-        await fn();
-        if (!this.destroyed && options.refreshDelayMs !== undefined) {
+    this.commandAbort?.abort(new Error(`Superseded by ${label}`));
+    this.commandQueue.clear();
+    const controller = new AbortController();
+    this.commandAbort = controller;
+
+    void this.commandQueue
+      .add(async () => {
+        if (this.destroyed || controller.signal.aborted) return;
+        await fn(controller.signal);
+        if (!this.destroyed && !controller.signal.aborted && options.refreshDelayMs !== undefined) {
           this.connection.requestRefresh(options.refreshDelayMs);
         }
-      } catch (err) {
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || this.destroyed) {
+          this.log.debug(`Command ${label} cancelled: ${err}`);
+          return;
+        }
         this.log.warn(`Command ${label} failed: ${err}`);
-        if (!this.destroyed && options.clearTransitionOnError) {
+        if (options.clearTransitionOnError) {
           this.clearExpectedTransition();
+          this.connection.requestRefresh(0);
           this.updateMatterState(this.connection.getStatus());
         }
-      }
-    })();
+      });
   }
 
   /**
    * Send the robot back to its dock cleanly without sending `stop()` first
    * (on Combo / newer firmwares `stop()` aborts the mission and prevents `dock()`
    * from moving a paused robot). If the robot is actively running, pause it first
-   * and wait briefly for it to leave the `run` phase before issuing `dock()`.
+   * and wait for it to leave the `run` phase before issuing `dock()`.
    */
-  private async dispatchGoHome(): Promise<void> {
-    if (this.goHomeInFlight) {
-      this.log.debug('goHome already in progress; ignoring duplicate request');
+  private async dispatchGoHome(signal?: AbortSignal): Promise<void> {
+    const status = this.connection.getStatus();
+    if (status.docked || status.docking) {
+      this.log.debug(`goHome: robot already ${status.docked ? 'docked' : 'docking'}`);
       return;
     }
-    this.goHomeInFlight = true;
-    try {
-      const status = this.connection.getStatus();
-      if (status.docked || status.docking) {
-        this.log.debug(`goHome: robot already ${status.docked ? 'docked' : 'docking'}`);
+    if (status.running) {
+      this.log.debug('goHome: pausing active run before docking');
+      await this.connection.pause();
+      if (this.destroyed || signal?.aborted) return;
+      this.connection.requestRefresh(500);
+      await this.waitUntilNotRunning(10_000, signal);
+      if (this.destroyed || signal?.aborted) return;
+      const latest = this.connection.getStatus();
+      if (latest.docked || latest.docking) {
         return;
       }
-      if (status.running) {
-        this.log.debug('goHome: pausing active run before docking');
-        await this.connection.pause();
-        this.connection.requestRefresh(500);
-        await this.waitUntilNotRunning(10_000);
-        if (this.destroyed) return;
-        const latest = this.connection.getStatus();
-        if (latest.docked || latest.docking) {
-          return;
-        }
-      }
-      if (!this.destroyed) {
-        await this.connection.dock();
-      }
-    } finally {
-      this.goHomeInFlight = false;
+    }
+    if (!this.destroyed && !signal?.aborted) {
+      await this.connection.dock();
     }
   }
 
-  private waitUntilNotRunning(timeoutMs: number): Promise<void> {
+  private waitUntilNotRunning(timeoutMs: number, signal?: AbortSignal): Promise<void> {
     if (this.destroyed || !this.connection.getStatus().running) {
       return Promise.resolve();
     }
-    return new Promise<void>((resolve) => {
+    if (signal?.aborted) {
+      return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error('Aborted'));
+    }
+    return new Promise<void>((resolve, reject) => {
       let settled = false;
-      const finish = () => {
-        if (settled) return;
-        settled = true;
+      const cleanup = () => {
         clearTimeout(timeout);
         clearInterval(pollTimer);
         this.connection.off('stateUpdate', onStateUpdate);
-        this.connection.off('disconnected', finish);
-        if (this.activeNotRunningCleanup === finish) {
-          this.activeNotRunningCleanup = null;
-        }
+        this.connection.off('disconnected', onDisconnect);
+        signal?.removeEventListener('abort', onAbort);
+      };
+      const succeed = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
         resolve();
       };
+      const fail = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
       const onStateUpdate = (status: RoombaStatus) => {
-        if (!status.running) {
-          finish();
-        }
+        if (!status.running) succeed();
+      };
+      const onDisconnect = () => {
+        fail(new Error('Roomba disconnected while waiting to pause before docking'));
+      };
+      const onAbort = () => {
+        fail(signal?.reason instanceof Error ? signal.reason : new Error('Wait aborted'));
       };
       const pollTimer = setInterval(() => {
         this.connection.requestRefresh(0);
       }, 1000);
-      const timeout = setTimeout(finish, timeoutMs);
-      this.activeNotRunningCleanup = finish;
+      const timeout = setTimeout(() => {
+        fail(new Error(`Timed out after ${timeoutMs}ms waiting for Roomba to pause before docking`));
+      }, timeoutMs);
       this.connection.on('stateUpdate', onStateUpdate);
-      this.connection.once('disconnected', finish);
+      this.connection.once('disconnected', onDisconnect);
+      signal?.addEventListener('abort', onAbort, { once: true });
     });
   }
 
@@ -1147,49 +1186,41 @@ export class RoombaDevice {
   }
 
   /**
+   * Synchronously validate pending clean mode & hardware state (pad/tank/bin)
+   * so doomed missions fail loudly during the Matter command handler before
+   * transitioning RunMode/OperationalState.
+   */
+  private validateBeforeCleaning(): void {
+    if (this.pendingCleanMode === undefined) return;
+    const denial = this.validateCleanMode(this.pendingCleanMode);
+    if (denial) {
+      this.log.error(
+        `Cannot start clean: selected clean mode ${this.pendingCleanMode} is unavailable — ${denial.statusText}`,
+      );
+      throw new Error(denial.statusText);
+    }
+
+    const mopGuard = this.preRunMopGuard(this.pendingCleanMode);
+    if (mopGuard) {
+      this.log.error(
+        `Cannot start mop/combo clean: ${mopGuard.statusText} (Matter errorStateId=${mopGuard.errorStateId})`,
+      );
+      try {
+        const payload = { errorStateId: mopGuard.errorStateId, errorStateLabel: mopGuard.statusText };
+        this.device.setAttribute('rvcOperationalState', 'operationalError', payload, this.log);
+      } catch (err) {
+        this.log.debug(`Pre-run mop-guard error surfacing failed: ${err}`);
+      }
+      throw new Error(mopGuard.statusText);
+    }
+  }
+
+  /**
    * Decide between a whole-home and a room-targeted clean based on the current
    * `selectedAreas`. Called when the controller transitions RvcRunMode -> Cleaning.
    */
   private async startCleaning(): Promise<void> {
-    // Gate against tool-mismatch: swappable robots can't do Mop with the bin
-    // installed or Vacuum with the mop reservoir installed. Throw early so the
-    // user sees a helpful message in the log and Matter's RvcOperationalState
-    // stays in whatever state it was, rather than going Running on a no-op clean.
     if (this.pendingCleanMode !== undefined) {
-      const denial = this.validateCleanMode(this.pendingCleanMode);
-      if (denial) {
-        this.log.error(
-          `Cannot start clean: selected clean mode ${this.pendingCleanMode} is unavailable — ${denial.statusText}`,
-        );
-        throw new Error(denial.statusText);
-      }
-
-      // Pre-run mop/water guard (Matter 1.4 §7.4.7.1 ErrorStateEnum 68-71).
-      // For any mop-involving mode on a combo or mop-only robot, surface
-      // MopCleaningPadMissing / WaterTankMissing / WaterTankEmpty as an
-      // OperationalError + event BEFORE dispatching the clean — so the
-      // controller shows a meaningful reason and the robot never starts a
-      // doomed mission. Roomba firmware itself will raise these eventually
-      // mid-run but by then the user is confused.
-      const mopGuard = this.preRunMopGuard(this.pendingCleanMode);
-      if (mopGuard) {
-        this.log.error(
-          `Cannot start mop/combo clean: ${mopGuard.statusText} (Matter errorStateId=${mopGuard.errorStateId})`,
-        );
-        // Surface the error state before throwing so Apple Home shows the
-        // right icon/notification rather than a generic failure. Setting the
-        // attribute is enough — matter.js's OperationalStateServer auto-emits
-        // the `operationalError` event (payload `{ errorState }`) on the
-        // attribute change, so we must NOT also trigger it manually (double
-        // event + wrong payload shape).
-        try {
-          const payload = { errorStateId: mopGuard.errorStateId, errorStateLabel: mopGuard.statusText };
-          this.device.setAttribute('rvcOperationalState', 'operationalError', payload, this.log);
-        } catch (err) {
-          this.log.debug(`Pre-run mop-guard error surfacing failed: ${err}`);
-        }
-        throw new Error(mopGuard.statusText);
-      }
       // Apply the Roomba-side cleaning preset (carpet boost + passes) that
       // matches the selected Matter mode. The robot remembers these
       // persistently, so the subsequent `clean()`/`cleanRoom()` picks them up.

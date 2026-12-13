@@ -4,8 +4,8 @@
 
 import { Local, type RobotState } from 'dorita980';
 import { EventEmitter } from 'events';
+import PQueue from 'p-queue';
 import type { AnsiLogger } from 'matterbridge/logger';
-import { withTimeout } from './utils.js';
 
 const ROBOT_CIPHERS = ['AES128-SHA256', 'TLS_AES_256_GCM_SHA384'];
 const CONNECT_TIMEOUT_MS = 30_000;
@@ -391,7 +391,11 @@ export class RoombaConnection extends EventEmitter {
   private latestState: RobotState = {};
   private refreshTimer: ReturnType<typeof setInterval> | null = null;
   private postCommandRefreshTimer: ReturnType<typeof setTimeout> | null = null;
-  private refreshInFlight: Promise<void> | null = null;
+  private readonly refreshQueue = new PQueue({
+    concurrency: 1,
+    timeout: 8_000,
+    throwOnTimeout: true,
+  });
   private currentRefreshIntervalMs = 0;
   private readonly activeRefreshMs: number;
   private readonly idleRefreshMs: number;
@@ -855,6 +859,7 @@ export class RoombaConnection extends EventEmitter {
 
   private stopPolling(): void {
     this.currentRefreshIntervalMs = 0;
+    this.refreshQueue.clear();
     if (this.refreshTimer) {
       clearInterval(this.refreshTimer);
       this.refreshTimer = null;
@@ -882,15 +887,14 @@ export class RoombaConnection extends EventEmitter {
 
   private refreshState(): Promise<void> {
     if (!this.robot || !this.connected) return Promise.resolve();
-    if (this.refreshInFlight) return this.refreshInFlight;
+    if (this.refreshQueue.pending + this.refreshQueue.size > 0) {
+      return this.refreshQueue.onIdle();
+    }
 
-    this.refreshInFlight = (async () => {
-      try {
-        const state = await withTimeout(
-          this.robot!.getRobotState(['batPct', 'bin', 'cleanMissionStatus', 'tankLvl']),
-          8_000,
-          'refreshState',
-        );
+    return this.refreshQueue
+      .add(async () => {
+        if (!this.robot || !this.connected) return;
+        const state = await this.robot.getRobotState(['batPct', 'bin', 'cleanMissionStatus', 'tankLvl']);
         if (!this.connected) return;
         this.mergeState(state);
         const status = this.getStatus();
@@ -905,14 +909,10 @@ export class RoombaConnection extends EventEmitter {
             void this.refreshState();
           }, desiredInterval);
         }
-      } catch (err) {
+      })
+      .catch((err) => {
         this.log.debug(`Failed to refresh state for ${this.config.blid}: ${err}`);
-      } finally {
-        this.refreshInFlight = null;
-      }
-    })();
-
-    return this.refreshInFlight;
+      });
   }
 
   /**
