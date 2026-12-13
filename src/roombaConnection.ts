@@ -525,91 +525,22 @@ export class RoombaConnection extends EventEmitter {
 
   private mergeState(state: RobotState): void {
     Object.assign(this.latestState, state);
-    this.captureDiscovery(state);
-    this.captureSkipCommand(state);
+    const discovery = mergeDiscoveredRegions(this.discoveredMaps, state, this.lastSeenCommandTime);
+    if (discovery) {
+      this.lastSeenCommandTime = discovery.time;
+      this.emit('roomsInMission', discovery.roomsInMission);
+      if (discovery.roomsDiscovered) this.emit('roomsDiscovered', discovery.roomsDiscovered);
+    }
+    const skipped = extractSkippedRegions(state, this.lastSkipCommandTime);
+    if (skipped) {
+      this.lastSkipCommandTime = skipped.time;
+      this.emit('regionsSkipped', skipped.skippedRegionIds);
+    }
   }
 
   private lastSeenCommandTime: number | undefined;
   /** Tracks the most recent skip command we emitted, so we don't re-emit on state heartbeats. */
   private lastSkipCommandTime: number | undefined;
-
-  /**
-   * Detect when the user (or anyone) pressed the "skip room" button on the iRobot
-   * app. This is the ONE real-time per-region signal Roomba firmware exposes —
-   * `sqft`/`mssnM` stay at 0 on j5+/j7+ so time-based cycling is the only
-   * automatic fallback, but skips let us advance currentArea precisely when a
-   * human actually moves the robot past a room.
-   */
-  private captureSkipCommand(state: RobotState): void {
-    const lc = state.lastCommand;
-    if (!lc || lc.command !== 'skip') return;
-    if (!Array.isArray(lc.regions) || lc.regions.length === 0) return;
-    // lastCommand.time is a seconds-since-epoch timestamp of when the command ran.
-    // Use it to dedup across repeated state heartbeats that echo the same command.
-    if (lc.time === this.lastSkipCommandTime) return;
-    this.lastSkipCommandTime = lc.time;
-    this.emit(
-      'regionsSkipped',
-      lc.regions.map((r) => r.region_id),
-    );
-  }
-
-  /**
-   * If a `lastCommand` with regions has just arrived, merge its regions into the discovered
-   * map set and emit a `roomsDiscovered` event with the accumulated catalog.
-   * Also emits a per-mission `roomsInMission` event describing what was in the command
-   * we just observed — handy for correlating region IDs with the room you pressed
-   * "Clean" on in the iRobot app.
-   */
-  private captureDiscovery(state: RobotState): void {
-    const lc = state.lastCommand;
-    if (!lc || !lc.pmap_id || !Array.isArray(lc.regions) || lc.regions.length === 0) return;
-
-    // Only fire once per distinct mission (lastCommand.time is the mission timestamp).
-    if (lc.time && lc.time === this.lastSeenCommandTime) return;
-    this.lastSeenCommandTime = lc.time;
-
-    const existing = this.discoveredMaps.get(lc.pmap_id) ?? {
-      pmapId: lc.pmap_id,
-      userPmapvId: lc.user_pmapv_id,
-      regions: [],
-    };
-    if (lc.user_pmapv_id) existing.userPmapvId = lc.user_pmapv_id;
-
-    const newRegionIds: string[] = [];
-    for (const region of lc.regions) {
-      if (!region || !region.region_id) continue;
-      if (existing.regions.some((r) => r.regionId === region.region_id)) continue;
-      existing.regions.push({
-        regionId: region.region_id,
-        type: region.type ?? 'rid',
-        firstSeen: Date.now(),
-      });
-      newRegionIds.push(region.region_id);
-    }
-    this.discoveredMaps.set(lc.pmap_id, existing);
-
-    // Per-mission event: tell listeners what was in THIS command (regardless of
-    // whether it's new or a repeat). This is what makes "clean one room, see its id"
-    // work as an identification strategy.
-    this.emit('roomsInMission', {
-      pmapId: lc.pmap_id,
-      userPmapvId: lc.user_pmapv_id,
-      command: lc.command,
-      selectAll: lc.select_all ?? false,
-      regions: lc.regions.map((r) => ({
-        regionId: r.region_id,
-        type: r.type ?? 'rid',
-        params: r.params,
-      })),
-      newRegionIds,
-      time: lc.time,
-    });
-
-    if (newRegionIds.length > 0) {
-      this.emit('roomsDiscovered', Array.from(this.discoveredMaps.values()));
-    }
-  }
 
   /** Returns the current discovery catalog (may be empty). */
   getDiscoveredMaps(): DiscoveredMap[] {
@@ -785,52 +716,12 @@ export class RoombaConnection extends EventEmitter {
     return 'unknown';
   }
 
-  /**
-   * Read current tool installation from MQTT state. Used to gate which modes
-   * are *currently* available on swappable models (owner physically swapped to
-   * the mop reservoir) and to detect pad faults on combo units.
-   */
   getInstalledTool(): RoombaInstalledTool {
-    const s = this.latestState;
-    const binInstalled = s.bin?.present !== false; // missing field defaults to "present"
-    const mopInstalled =
-      (typeof s.tankLvl === 'number' && s.tankLvl >= 0 && s.bin?.present === false) ||
-      s.mopReady?.tankPresent === true ||
-      (s.detectedPad !== undefined && s.detectedPad !== 'invalid');
-    const padFaulted = s.detectedPad === 'invalid';
-    return { binInstalled, mopInstalled, padFaulted };
+    return detectInstalledTool(this.latestState);
   }
 
   getStatus(): RoombaStatus {
-    const s = this.latestState;
-    const phase = s.cleanMissionStatus?.phase ?? 'charge';
-    const cycle = s.cleanMissionStatus?.cycle ?? 'none';
-    const errorCode = s.cleanMissionStatus?.error ?? 0;
-
-    const running = phase === 'run';
-    const charging = phase === 'charge' || phase === 'recharge';
-    const docking = phase === 'hmUsrDock' || phase === 'hmMidMsn' || phase === 'hmPostMsn';
-    const paused = !running && cycle === 'clean' && phase === 'stop';
-    const stuck = phase === 'stuck';
-
-    return {
-      running,
-      charging,
-      docking,
-      paused,
-      stuck,
-      batteryLevel: s.batPct ?? 0,
-      binFull: s.bin?.full ?? false,
-      tankLevel: s.tankLvl ?? 0,
-      phase,
-      errorCode,
-      cycle,
-      name: s.name ?? this.config.name ?? `Roomba ${this.config.blid}`,
-      missionSqft: s.cleanMissionStatus?.sqft ?? 0,
-      missionElapsedMin: s.cleanMissionStatus?.mssnM ?? 0,
-      avgMissionMin: s.bbmssn?.aMssnM ?? 0,
-      installedTool: this.getInstalledTool(),
-    };
+    return buildRoombaStatus(this.latestState, this.config);
   }
 
   private startPolling(): void {
@@ -1026,4 +917,132 @@ export class RoombaConnection extends EventEmitter {
   getDeviceName(): string {
     return this.config.name ?? `Roomba ${this.config.blid}`;
   }
+}
+
+/**
+ * Detect when the user (or anyone) pressed the "skip room" button on the iRobot
+ * app. This is the ONE real-time per-region signal Roomba firmware exposes —
+ * `sqft`/`mssnM` stay at 0 on j5+/j7+ so time-based cycling is the only
+ * automatic fallback, but skips let us advance currentArea precisely when a
+ * human actually moves the robot past a room.
+ */
+export function extractSkippedRegions(
+  state: RobotState,
+  lastSkipCommandTime: number | undefined,
+): { skippedRegionIds: string[]; time: number | undefined } | null {
+  const lc = state.lastCommand;
+  if (!lc || lc.command !== 'skip') return null;
+  if (!Array.isArray(lc.regions) || lc.regions.length === 0) return null;
+  // lastCommand.time is a seconds-since-epoch timestamp of when the command ran.
+  // Use it to dedup across repeated state heartbeats that echo the same command.
+  if (lc.time === lastSkipCommandTime) return null;
+  return { skippedRegionIds: lc.regions.map((r) => r.region_id), time: lc.time };
+}
+
+/**
+ * If a `lastCommand` with regions has just arrived, merge its regions into the discovered
+ * map set and return the `roomsInMission` / `roomsDiscovered` payloads.
+ */
+export function mergeDiscoveredRegions(
+  discoveredMaps: Map<string, DiscoveredMap>,
+  state: RobotState,
+  lastSeenCommandTime: number | undefined,
+) {
+  const lc = state.lastCommand;
+  if (!lc || !lc.pmap_id || !Array.isArray(lc.regions) || lc.regions.length === 0) return null;
+
+  // Only fire once per distinct mission (lastCommand.time is the mission timestamp).
+  if (lc.time && lc.time === lastSeenCommandTime) return null;
+
+  const existing = discoveredMaps.get(lc.pmap_id) ?? {
+    pmapId: lc.pmap_id,
+    userPmapvId: lc.user_pmapv_id,
+    regions: [],
+  };
+  if (lc.user_pmapv_id) existing.userPmapvId = lc.user_pmapv_id;
+
+  const newRegionIds: string[] = [];
+  for (const region of lc.regions) {
+    if (!region || !region.region_id) continue;
+    if (existing.regions.some((r) => r.regionId === region.region_id)) continue;
+    existing.regions.push({
+      regionId: region.region_id,
+      type: region.type ?? 'rid',
+      firstSeen: Date.now(),
+    });
+    newRegionIds.push(region.region_id);
+  }
+  discoveredMaps.set(lc.pmap_id, existing);
+
+  // Per-mission event: tell listeners what was in THIS command (regardless of
+  // whether it's new or a repeat). This is what makes "clean one room, see its id"
+  // work as an identification strategy.
+  const roomsInMission = {
+    pmapId: lc.pmap_id,
+    userPmapvId: lc.user_pmapv_id,
+    command: lc.command,
+    selectAll: lc.select_all ?? false,
+    regions: lc.regions.map((r) => ({
+      regionId: r.region_id,
+      type: r.type ?? 'rid',
+      params: r.params,
+    })),
+    newRegionIds,
+    time: lc.time,
+  };
+
+  return {
+    time: lc.time,
+    roomsInMission,
+    roomsDiscovered: newRegionIds.length > 0 ? Array.from(discoveredMaps.values()) : undefined,
+  };
+}
+
+/**
+ * Read current tool installation from MQTT state. Used to gate which modes
+ * are *currently* available on swappable models (owner physically swapped to
+ * the mop reservoir) and to detect pad faults on combo units.
+ */
+export function detectInstalledTool(s: RobotState): RoombaInstalledTool {
+  const binInstalled = s.bin?.present !== false; // missing field defaults to "present"
+  const mopInstalled =
+    (typeof s.tankLvl === 'number' && s.tankLvl >= 0 && s.bin?.present === false) ||
+    s.mopReady?.tankPresent === true ||
+    (s.detectedPad !== undefined && s.detectedPad !== 'invalid');
+  const padFaulted = s.detectedPad === 'invalid';
+  return { binInstalled, mopInstalled, padFaulted };
+}
+
+export function buildRoombaStatus(
+  s: RobotState,
+  config: Pick<RoombaDeviceConfig, 'blid' | 'name'>,
+): RoombaStatus {
+  const phase = s.cleanMissionStatus?.phase ?? 'charge';
+  const cycle = s.cleanMissionStatus?.cycle ?? 'none';
+  const errorCode = s.cleanMissionStatus?.error ?? 0;
+
+  const running = phase === 'run';
+  const charging = phase === 'charge' || phase === 'recharge';
+  const docking = phase === 'hmUsrDock' || phase === 'hmMidMsn' || phase === 'hmPostMsn';
+  const paused = !running && cycle === 'clean' && phase === 'stop';
+  const stuck = phase === 'stuck';
+
+  return {
+    running,
+    charging,
+    docking,
+    paused,
+    stuck,
+    batteryLevel: s.batPct ?? 0,
+    binFull: s.bin?.full ?? false,
+    tankLevel: s.tankLvl ?? 0,
+    phase,
+    errorCode,
+    cycle,
+    name: s.name ?? config.name ?? `Roomba ${config.blid}`,
+    missionSqft: s.cleanMissionStatus?.sqft ?? 0,
+    missionElapsedMin: s.cleanMissionStatus?.mssnM ?? 0,
+    avgMissionMin: s.bbmssn?.aMssnM ?? 0,
+    installedTool: detectInstalledTool(s),
+  };
 }
