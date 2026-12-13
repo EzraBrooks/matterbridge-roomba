@@ -5,6 +5,7 @@
 import { Local, type RobotState } from 'dorita980';
 import { EventEmitter } from 'events';
 import type { AnsiLogger } from 'matterbridge/logger';
+import { withTimeout } from './utils.js';
 
 const ROBOT_CIPHERS = ['AES128-SHA256', 'TLS_AES_256_GCM_SHA384'];
 const CONNECT_TIMEOUT_MS = 30_000;
@@ -390,6 +391,8 @@ export class RoombaConnection extends EventEmitter {
   private latestState: RobotState = {};
   private refreshTimer: ReturnType<typeof setInterval> | null = null;
   private postCommandRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private refreshInFlight: Promise<void> | null = null;
+  private currentRefreshIntervalMs = 0;
   private readonly activeRefreshMs: number;
   private readonly idleRefreshMs: number;
   /** Accumulated map of pmap_id -> discovered rooms, populated while `discoverRooms` is on. */
@@ -844,12 +847,14 @@ export class RoombaConnection extends EventEmitter {
   private startPolling(): void {
     this.stopPolling();
     const interval = this.getDesiredPollingInterval(this.getStatus());
+    this.currentRefreshIntervalMs = interval;
     this.refreshTimer = setInterval(() => {
-      this.refreshState();
+      void this.refreshState();
     }, interval);
   }
 
   private stopPolling(): void {
+    this.currentRefreshIntervalMs = 0;
     if (this.refreshTimer) {
       clearInterval(this.refreshTimer);
       this.refreshTimer = null;
@@ -875,23 +880,39 @@ export class RoombaConnection extends EventEmitter {
     }, delayMs);
   }
 
-  private async refreshState(): Promise<void> {
-    if (!this.robot || !this.connected) return;
-    try {
-      const state = await this.robot.getRobotState(['batPct', 'bin', 'cleanMissionStatus', 'tankLvl']);
-      this.mergeState(state);
-      const status = this.getStatus();
-      this.emit('stateUpdate', status);
+  private refreshState(): Promise<void> {
+    if (!this.robot || !this.connected) return Promise.resolve();
+    if (this.refreshInFlight) return this.refreshInFlight;
 
-      // Adjust polling rate based on activity
-      const desiredInterval = this.getDesiredPollingInterval(status);
-      if (this.refreshTimer) {
-        clearInterval(this.refreshTimer);
-        this.refreshTimer = setInterval(() => this.refreshState(), desiredInterval);
+    this.refreshInFlight = (async () => {
+      try {
+        const state = await withTimeout(
+          this.robot!.getRobotState(['batPct', 'bin', 'cleanMissionStatus', 'tankLvl']),
+          8_000,
+          'refreshState',
+        );
+        if (!this.connected) return;
+        this.mergeState(state);
+        const status = this.getStatus();
+        this.emit('stateUpdate', status);
+
+        // Adjust polling rate only when the activity cadence actually shifts.
+        const desiredInterval = this.getDesiredPollingInterval(status);
+        if (this.refreshTimer && desiredInterval !== this.currentRefreshIntervalMs) {
+          clearInterval(this.refreshTimer);
+          this.currentRefreshIntervalMs = desiredInterval;
+          this.refreshTimer = setInterval(() => {
+            void this.refreshState();
+          }, desiredInterval);
+        }
+      } catch (err) {
+        this.log.debug(`Failed to refresh state for ${this.config.blid}: ${err}`);
+      } finally {
+        this.refreshInFlight = null;
       }
-    } catch (err) {
-      this.log.debug(`Failed to refresh state for ${this.config.blid}: ${err}`);
-    }
+    })();
+
+    return this.refreshInFlight;
   }
 
   /**

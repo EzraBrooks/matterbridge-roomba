@@ -10,6 +10,7 @@ type CommandHandler = (data: { request: Record<string, unknown> }) => Promise<vo
 const registeredHandlers = new Map<string, CommandHandler>();
 
 const setAttributeCalls: Array<{ cluster: string; attribute: string; value: unknown }> = [];
+const mockAttributes = new Map<string, unknown>();
 
 vi.mock('matterbridge/devices', () => {
   class MockRoboticVacuumCleaner {
@@ -18,8 +19,10 @@ vi.mock('matterbridge/devices', () => {
       registeredHandlers.set(command, handler);
     }
     setAttribute = vi.fn((cluster: string, attribute: string, value: unknown) => {
+      mockAttributes.set(`${cluster}.${attribute}`, value);
       setAttributeCalls.push({ cluster, attribute, value });
     });
+    getAttribute = vi.fn((cluster: string, attribute: string) => mockAttributes.get(`${cluster}.${attribute}`));
     triggerEvent = vi.fn().mockResolvedValue(undefined);
     createDefaultBasicInformationClusterServer = vi.fn();
     createDefaultBridgedDeviceBasicInformationClusterServer = vi.fn();
@@ -105,6 +108,7 @@ describe('RoombaDevice command handlers', () => {
   afterEach(() => {
     registeredHandlers.clear();
     setAttributeCalls.length = 0;
+    mockAttributes.clear();
     vi.useRealTimers();
   });
 
@@ -225,6 +229,9 @@ describe('RoombaDevice command handlers', () => {
     setAttributeCalls.length = 0;
 
     registeredHandlers.get('RvcRunMode.changeToMode')!({ request: { newMode: RUN_MODE_CLEANING } });
+    // Matterbridge synchronously transitions endpoint state on changeToMode acceptance.
+    mockAttributes.set('rvcRunMode.currentMode', RUN_MODE_CLEANING);
+    mockAttributes.set('rvcOperationalState.operationalState', RvcOperationalState.OperationalState.Running);
     await flushMicrotasks();
 
     expect(setAttributeCalls).toContainEqual({
@@ -245,5 +252,45 @@ describe('RoombaDevice command handlers', () => {
         { value: RvcCleanMode.ModeTag.Mop },
       ],
     });
+  });
+
+  it('diffs against live endpoint attributes so already-matching Matterbridge state is not rewritten', () => {
+    const conn = new MockRoombaConnection(makeStatus({ docked: false, phase: 'stop', cycle: 'none' }));
+    const dev = new RoombaDevice(conn as unknown as RoombaConnection, createSilentLogger(), 'serial-1', undefined, true);
+    dev.markActive();
+    dev.initializeState();
+    setAttributeCalls.length = 0;
+
+    // Simulate Matterbridge mutating currentMode and operationalState synchronously on command.
+    mockAttributes.set('rvcRunMode.currentMode', RUN_MODE_CLEANING);
+    mockAttributes.set('rvcOperationalState.operationalState', RvcOperationalState.OperationalState.Running);
+
+    conn.status = makeStatus({ running: true, phase: 'run', cycle: 'clean' });
+    conn.emit('stateUpdate', conn.status);
+
+    expect(setAttributeCalls.filter((c) => c.attribute === 'currentMode' || c.attribute === 'operationalState')).toEqual(
+      [],
+    );
+  });
+
+  it('detaches listeners and cancels pending pause-wait timers on destroy()', async () => {
+    vi.useFakeTimers();
+    const conn = new MockRoombaConnection(makeStatus({ running: true, phase: 'run', cycle: 'clean' }));
+    const dev = new RoombaDevice(conn as unknown as RoombaConnection, createSilentLogger(), 'serial-1', undefined, true);
+    dev.markActive();
+
+    expect(conn.listenerCount('stateUpdate')).toBe(1);
+    expect(conn.listenerCount('regionsSkipped')).toBe(1);
+
+    registeredHandlers.get('goHome')!({ request: {} });
+    await flushMicrotasks();
+
+    dev.destroy();
+
+    expect(conn.listenerCount('stateUpdate')).toBe(0);
+    expect(conn.listenerCount('regionsSkipped')).toBe(0);
+
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(conn.dock).not.toHaveBeenCalled();
   });
 });

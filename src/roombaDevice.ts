@@ -894,8 +894,32 @@ export class RoombaDevice {
   }
 
   private goHomeInFlight = false;
+  private destroyed = false;
+  private activeNotRunningCleanup: (() => void) | null = null;
   private expectedTransition: { target: 'running' | 'paused' | 'docking'; timer: ReturnType<typeof setTimeout> } | null =
     null;
+
+  private readonly stateUpdateListener = (status: RoombaStatus): void => {
+    this.updateMatterState(status);
+  };
+
+  private readonly regionsSkippedListener = (skippedRegionIds: string[]): void => {
+    this.handleRegionsSkipped(skippedRegionIds);
+  };
+
+  /**
+   * Cancel timers and detach connection listeners during platform shutdown.
+   */
+  destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.endpointActive = false;
+    this.clearExpectedTransition();
+    this.activeNotRunningCleanup?.();
+    this.activeNotRunningCleanup = null;
+    this.connection.off('stateUpdate', this.stateUpdateListener);
+    this.connection.off('regionsSkipped', this.regionsSkippedListener);
+  }
 
   private setExpectedTransition(target: 'running' | 'paused' | 'docking', ttlMs: number): void {
     this.clearExpectedTransition();
@@ -948,14 +972,15 @@ export class RoombaDevice {
   ): void {
     void (async () => {
       await Promise.resolve();
+      if (this.destroyed) return;
       try {
         await fn();
-        if (options.refreshDelayMs !== undefined) {
+        if (!this.destroyed && options.refreshDelayMs !== undefined) {
           this.connection.requestRefresh(options.refreshDelayMs);
         }
       } catch (err) {
         this.log.warn(`Command ${label} failed: ${err}`);
-        if (options.clearTransitionOnError) {
+        if (!this.destroyed && options.clearTransitionOnError) {
           this.clearExpectedTransition();
           this.updateMatterState(this.connection.getStatus());
         }
@@ -986,19 +1011,22 @@ export class RoombaDevice {
         await this.connection.pause();
         this.connection.requestRefresh(500);
         await this.waitUntilNotRunning(10_000);
+        if (this.destroyed) return;
         const latest = this.connection.getStatus();
         if (latest.docked || latest.docking) {
           return;
         }
       }
-      await this.connection.dock();
+      if (!this.destroyed) {
+        await this.connection.dock();
+      }
     } finally {
       this.goHomeInFlight = false;
     }
   }
 
   private waitUntilNotRunning(timeoutMs: number): Promise<void> {
-    if (!this.connection.getStatus().running) {
+    if (this.destroyed || !this.connection.getStatus().running) {
       return Promise.resolve();
     }
     return new Promise<void>((resolve) => {
@@ -1010,6 +1038,9 @@ export class RoombaDevice {
         clearInterval(pollTimer);
         this.connection.off('stateUpdate', onStateUpdate);
         this.connection.off('disconnected', finish);
+        if (this.activeNotRunningCleanup === finish) {
+          this.activeNotRunningCleanup = null;
+        }
         resolve();
       };
       const onStateUpdate = (status: RoombaStatus) => {
@@ -1021,6 +1052,7 @@ export class RoombaDevice {
         this.connection.requestRefresh(0);
       }, 1000);
       const timeout = setTimeout(finish, timeoutMs);
+      this.activeNotRunningCleanup = finish;
       this.connection.on('stateUpdate', onStateUpdate);
       this.connection.once('disconnected', finish);
     });
@@ -1454,16 +1486,12 @@ export class RoombaDevice {
   }
 
   private listenForStateUpdates(): void {
-    this.connection.on('stateUpdate', (status: RoombaStatus) => {
-      this.updateMatterState(status);
-    });
+    this.connection.on('stateUpdate', this.stateUpdateListener);
     // User pressed "skip room" on the iRobot app — immediately advance currentArea
     // past the skipped region if it matches one we're tracking. This is the most
     // reliable real-time signal for per-region transitions; time-based cycling is
     // only a fallback when no skip is observed.
-    this.connection.on('regionsSkipped', (skippedRegionIds: string[]) => {
-      this.handleRegionsSkipped(skippedRegionIds);
-    });
+    this.connection.on('regionsSkipped', this.regionsSkippedListener);
   }
 
   /**
@@ -1565,25 +1593,51 @@ export class RoombaDevice {
   private robotHasSeenTank = false;
 
   /**
+   * Read the live cluster attribute from Matterbridge (falling back to lastPushed
+   * when getAttribute is unavailable or throws), so internal Matterbridge mutations
+   * never cause missed reconciliations or redundant "from X to X" writes.
+   */
+  private readCurrentAttribute<T>(cluster: string, attribute: string, fallback: T | undefined): T | undefined {
+    const dev = this.device as unknown as {
+      getAttribute?: (cluster: string, attribute: string, log?: AnsiLogger) => unknown;
+    };
+    if (typeof dev.getAttribute !== 'function') {
+      return fallback;
+    }
+    try {
+      const value = dev.getAttribute(cluster, attribute);
+      return value !== undefined ? (value as T) : fallback;
+    } catch {
+      return fallback;
+    }
+  }
+
+  /**
    * Push current Roomba state to the Matter device attributes, skipping writes whose
-   * value hasn't changed since the previous push.
+   * value already matches live endpoint state.
    */
   updateMatterState(status: RoombaStatus): void {
-    if (!this.endpointActive) return;
+    if (!this.endpointActive || this.destroyed) return;
     try {
       const holdTransition = this.shouldHoldForTransition(status);
       if (!holdTransition) {
         const runMode = statusToRunMode(status);
-        if (runMode !== this.lastPushed.runMode) {
+        const currentRunMode = this.readCurrentAttribute<number>('rvcRunMode', 'currentMode', this.lastPushed.runMode);
+        if (runMode !== currentRunMode) {
           this.device.setAttribute('rvcRunMode', 'currentMode', runMode, this.log);
-          this.lastPushed.runMode = runMode;
         }
+        this.lastPushed.runMode = runMode;
 
         const opState = statusToOperationalState(status);
-        if (opState !== this.lastPushed.opState) {
+        const currentOpState = this.readCurrentAttribute<number>(
+          'rvcOperationalState',
+          'operationalState',
+          this.lastPushed.opState,
+        );
+        if (opState !== currentOpState) {
           this.device.setAttribute('rvcOperationalState', 'operationalState', opState, this.log);
-          this.lastPushed.opState = opState;
         }
+        this.lastPushed.opState = opState;
       }
 
       // Roomba reports bin-full and tank-empty as separate booleans from the
