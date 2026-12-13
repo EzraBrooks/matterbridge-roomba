@@ -1,9 +1,9 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { RvcOperationalState } from 'matterbridge/matter/clusters';
+import { RvcCleanMode, RvcOperationalState } from 'matterbridge/matter/clusters';
 import type { AnsiLogger } from 'matterbridge/logger';
 import type { RoombaConnection, RoombaStatus } from '../src/roombaConnection.js';
-import { RUN_MODE_CLEANING, RUN_MODE_IDLE } from '../src/stateMapping.js';
+import { CLEAN_MODE_VACUUM_AND_MOP, RUN_MODE_CLEANING, RUN_MODE_IDLE } from '../src/stateMapping.js';
 
 type CommandHandler = (data: { request: Record<string, unknown> }) => Promise<void> | void;
 
@@ -36,7 +36,7 @@ vi.mock('matterbridge', () => ({
   },
 }));
 
-const { RoombaDevice } = await import('../src/roombaDevice.js');
+const { RoombaDevice, buildSupportedCleanModes } = await import('../src/roombaDevice.js');
 
 function makeStatus(overrides: Partial<RoombaStatus> = {}): RoombaStatus {
   return {
@@ -231,6 +231,19 @@ describe('RoombaDevice command handlers', () => {
       cluster: 'rvcOperationalState',
       attribute: 'operationalState',
       value: RvcOperationalState.OperationalState.Stopped,
+    });
+  });
+
+  it('exposes Vacuum & Mop with only Vacuum and Mop tags for combo robots', () => {
+    const modes = buildSupportedCleanModes('combo', { multiPass: true, carpetBoost: true });
+    const comboMode = modes.find((m) => m.mode === CLEAN_MODE_VACUUM_AND_MOP);
+    expect(comboMode).toEqual({
+      label: 'Vacuum & Mop',
+      mode: CLEAN_MODE_VACUUM_AND_MOP,
+      modeTags: [
+        { value: RvcCleanMode.ModeTag.Vacuum },
+        { value: RvcCleanMode.ModeTag.Mop },
+      ],
     });
   });
 });
