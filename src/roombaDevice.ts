@@ -757,13 +757,9 @@ export class RoombaDevice {
 
   private configureCommandHandlers(): void {
     // Identify: make the robot beep
-    this.device.addCommandHandler('identify', async () => {
+    this.device.addCommandHandler('identify', () => {
       this.log.info(`Identify requested for ${this.connection.getDeviceName()}`);
-      try {
-        await this.connection.find();
-      } catch (err) {
-        this.log.warn(`Failed to identify robot: ${err}`);
-      }
+      this.runAsyncCommand('identify', () => this.connection.find());
     });
 
     // RvcRunMode: change run mode (start/stop cleaning).
@@ -775,25 +771,39 @@ export class RoombaDevice {
     // Fully-qualified name because the short key 'changeToMode' also targets
     // ModeSelect and would collide with RvcCleanMode.changeToMode (whose mode
     // ids 1-4 overlap with our run-mode ids numerically).
-    this.device.addCommandHandler('RvcRunMode.changeToMode', async ({ request }) => {
+    this.device.addCommandHandler('RvcRunMode.changeToMode', ({ request }) => {
       const newMode = request.newMode;
       this.log.info(`RvcRunMode.changeToMode requested: ${newMode}`);
-      try {
-        if (newMode === RUN_MODE_CLEANING) {
-          const status = this.connection.getStatus();
-          if (status.paused) {
-            await this.connection.resume();
-          } else {
-            await this.startCleaning();
-          }
-        } else if (newMode === RUN_MODE_MAPPING) {
-          this.log.info('Starting mapping / training run');
-          await this.connection.train();
-        } else if (newMode === RUN_MODE_IDLE) {
-          await this.connection.stop();
-        }
-      } catch (err) {
-        this.log.warn(`Failed to change run mode: ${err}`);
+      if (newMode === RUN_MODE_CLEANING) {
+        this.setExpectedTransition('running', 8_000);
+        this.runAsyncCommand(
+          'changeToMode(Cleaning)',
+          async () => {
+            const status = this.connection.getStatus();
+            if (status.paused) {
+              await this.connection.resume();
+            } else {
+              await this.startCleaning();
+            }
+          },
+          { refreshDelayMs: 1500, clearTransitionOnError: true },
+        );
+      } else if (newMode === RUN_MODE_MAPPING) {
+        this.setExpectedTransition('running', 8_000);
+        this.runAsyncCommand(
+          'changeToMode(Mapping)',
+          async () => {
+            this.log.info('Starting mapping / training run');
+            await this.connection.train();
+          },
+          { refreshDelayMs: 1500, clearTransitionOnError: true },
+        );
+      } else if (newMode === RUN_MODE_IDLE) {
+        this.setExpectedTransition('docking', 12_000);
+        this.runAsyncCommand('changeToMode(Idle)', () => this.dispatchGoHome(), {
+          refreshDelayMs: 1500,
+          clearTransitionOnError: true,
+        });
       }
     });
 
@@ -854,46 +864,166 @@ export class RoombaDevice {
     // — which covers the user-facing path today.
 
     // RvcOperationalState: pause, resume, goHome
-    this.device.addCommandHandler('pause', async () => {
+    // All command handlers return immediately so Matter Invoke transactions
+    // never block waiting for MQTT round-trips or settle timers.
+    this.device.addCommandHandler('pause', () => {
       this.log.info('Pause requested');
-      try {
-        await this.connection.pause();
-      } catch (err) {
-        this.log.warn(`Failed to pause: ${err}`);
-      }
+      this.setExpectedTransition('paused', 8_000);
+      this.runAsyncCommand('pause', () => this.connection.pause(), {
+        refreshDelayMs: 1500,
+        clearTransitionOnError: true,
+      });
     });
 
-    this.device.addCommandHandler('resume', async () => {
+    this.device.addCommandHandler('resume', () => {
       this.log.info('Resume requested');
-      try {
-        await this.connection.resume();
-      } catch (err) {
-        this.log.warn(`Failed to resume: ${err}`);
-      }
+      this.setExpectedTransition('running', 8_000);
+      this.runAsyncCommand('resume', () => this.connection.resume(), {
+        refreshDelayMs: 1500,
+        clearTransitionOnError: true,
+      });
     });
 
-    this.device.addCommandHandler('goHome', async () => {
+    this.device.addCommandHandler('goHome', () => {
       this.log.info('Go home requested');
+      this.setExpectedTransition('docking', 12_000);
+      this.runAsyncCommand('goHome', () => this.dispatchGoHome(), {
+        refreshDelayMs: 1500,
+        clearTransitionOnError: true,
+      });
+    });
+  }
+
+  private goHomeInFlight = false;
+  private expectedTransition: { target: 'running' | 'paused' | 'docking'; timer: ReturnType<typeof setTimeout> } | null =
+    null;
+
+  private setExpectedTransition(target: 'running' | 'paused' | 'docking', ttlMs: number): void {
+    this.clearExpectedTransition();
+    // Matterbridge mutates currentMode / operationalState synchronously on command
+    // acceptance, so invalidate our diff cache to ensure reconciliation writes through.
+    this.lastPushed.runMode = undefined;
+    this.lastPushed.opState = undefined;
+    const timer = setTimeout(() => {
+      this.expectedTransition = null;
+      this.connection.requestRefresh(0);
+      this.updateMatterState(this.connection.getStatus());
+    }, ttlMs);
+    timer.unref?.();
+    this.expectedTransition = { target, timer };
+  }
+
+  private clearExpectedTransition(): void {
+    if (!this.expectedTransition) return;
+    clearTimeout(this.expectedTransition.timer);
+    this.expectedTransition = null;
+  }
+
+  private shouldHoldForTransition(status: RoombaStatus): boolean {
+    if (!this.expectedTransition) return false;
+    if (status.errorCode !== 0 || status.stuck) {
+      this.clearExpectedTransition();
+      return false;
+    }
+    const target = this.expectedTransition.target;
+    const reached =
+      (target === 'running' && status.running) ||
+      (target === 'paused' && !status.running) ||
+      (target === 'docking' && (status.docking || status.docked));
+    if (reached) {
+      this.clearExpectedTransition();
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Run a device command outside the Matter Invoke transaction and optionally
+   * schedule a state refresh afterwards. Yields one microtask before running
+   * `fn` so synchronous pre-await writes don't contend on the active Invoke tx.
+   */
+  private runAsyncCommand(
+    label: string,
+    fn: () => Promise<void>,
+    options: { refreshDelayMs?: number; clearTransitionOnError?: boolean } = {},
+  ): void {
+    void (async () => {
+      await Promise.resolve();
       try {
-        // Some Roomba firmwares auto-resume a paused mission when the robot reaches
-        // the dock — it bounces off, completes, redocks, loops. Sending `stop()`
-        // first cancels the active/paused mission so the subsequent `dock()` results
-        // in a clean single-dock with no mission to resume.
-        const status = this.connection.getStatus();
-        if (status.running || status.paused) {
-          this.log.debug('goHome: mission active, stopping before dock');
-          try {
-            await this.connection.stop();
-          } catch (err) {
-            this.log.debug(`goHome: stop() returned ${err}; continuing to dock anyway`);
-          }
-          // Brief settle time so the robot processes the stop before we tell it to dock.
-          await new Promise((resolve) => setTimeout(resolve, 1500));
+        await fn();
+        if (options.refreshDelayMs !== undefined) {
+          this.connection.requestRefresh(options.refreshDelayMs);
         }
-        await this.connection.dock();
       } catch (err) {
-        this.log.warn(`Failed to dock: ${err}`);
+        this.log.warn(`Command ${label} failed: ${err}`);
+        if (options.clearTransitionOnError) {
+          this.clearExpectedTransition();
+          this.updateMatterState(this.connection.getStatus());
+        }
       }
+    })();
+  }
+
+  /**
+   * Send the robot back to its dock cleanly without sending `stop()` first
+   * (on Combo / newer firmwares `stop()` aborts the mission and prevents `dock()`
+   * from moving a paused robot). If the robot is actively running, pause it first
+   * and wait briefly for it to leave the `run` phase before issuing `dock()`.
+   */
+  private async dispatchGoHome(): Promise<void> {
+    if (this.goHomeInFlight) {
+      this.log.debug('goHome already in progress; ignoring duplicate request');
+      return;
+    }
+    this.goHomeInFlight = true;
+    try {
+      const status = this.connection.getStatus();
+      if (status.docked || status.docking) {
+        this.log.debug(`goHome: robot already ${status.docked ? 'docked' : 'docking'}`);
+        return;
+      }
+      if (status.running) {
+        this.log.debug('goHome: pausing active run before docking');
+        await this.connection.pause();
+        this.connection.requestRefresh(500);
+        await this.waitUntilNotRunning(10_000);
+        const latest = this.connection.getStatus();
+        if (latest.docked || latest.docking) {
+          return;
+        }
+      }
+      await this.connection.dock();
+    } finally {
+      this.goHomeInFlight = false;
+    }
+  }
+
+  private waitUntilNotRunning(timeoutMs: number): Promise<void> {
+    if (!this.connection.getStatus().running) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        clearInterval(pollTimer);
+        this.connection.off('stateUpdate', onStateUpdate);
+        this.connection.off('disconnected', finish);
+        resolve();
+      };
+      const onStateUpdate = (status: RoombaStatus) => {
+        if (!status.running) {
+          finish();
+        }
+      };
+      const pollTimer = setInterval(() => {
+        this.connection.requestRefresh(0);
+      }, 1000);
+      const timeout = setTimeout(finish, timeoutMs);
+      this.connection.on('stateUpdate', onStateUpdate);
+      this.connection.once('disconnected', finish);
     });
   }
 
@@ -1442,16 +1572,19 @@ export class RoombaDevice {
   updateMatterState(status: RoombaStatus): void {
     if (!this.endpointActive) return;
     try {
-      const runMode = statusToRunMode(status);
-      if (runMode !== this.lastPushed.runMode) {
-        this.device.setAttribute('rvcRunMode', 'currentMode', runMode, this.log);
-        this.lastPushed.runMode = runMode;
-      }
+      const holdTransition = this.shouldHoldForTransition(status);
+      if (!holdTransition) {
+        const runMode = statusToRunMode(status);
+        if (runMode !== this.lastPushed.runMode) {
+          this.device.setAttribute('rvcRunMode', 'currentMode', runMode, this.log);
+          this.lastPushed.runMode = runMode;
+        }
 
-      const opState = statusToOperationalState(status);
-      if (opState !== this.lastPushed.opState) {
-        this.device.setAttribute('rvcOperationalState', 'operationalState', opState, this.log);
-        this.lastPushed.opState = opState;
+        const opState = statusToOperationalState(status);
+        if (opState !== this.lastPushed.opState) {
+          this.device.setAttribute('rvcOperationalState', 'operationalState', opState, this.log);
+          this.lastPushed.opState = opState;
+        }
       }
 
       // Roomba reports bin-full and tank-empty as separate booleans from the

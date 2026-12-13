@@ -1,0 +1,236 @@
+import { EventEmitter } from 'node:events';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { RvcOperationalState } from 'matterbridge/matter/clusters';
+import type { AnsiLogger } from 'matterbridge/logger';
+import type { RoombaConnection, RoombaStatus } from '../src/roombaConnection.js';
+import { RUN_MODE_CLEANING, RUN_MODE_IDLE } from '../src/stateMapping.js';
+
+type CommandHandler = (data: { request: Record<string, unknown> }) => Promise<void> | void;
+
+const registeredHandlers = new Map<string, CommandHandler>();
+
+const setAttributeCalls: Array<{ cluster: string; attribute: string; value: unknown }> = [];
+
+vi.mock('matterbridge/devices', () => {
+  class MockRoboticVacuumCleaner {
+    behaviors = { require: vi.fn() };
+    addCommandHandler(command: string, handler: CommandHandler) {
+      registeredHandlers.set(command, handler);
+    }
+    setAttribute = vi.fn((cluster: string, attribute: string, value: unknown) => {
+      setAttributeCalls.push({ cluster, attribute, value });
+    });
+    triggerEvent = vi.fn().mockResolvedValue(undefined);
+    createDefaultBasicInformationClusterServer = vi.fn();
+    createDefaultBridgedDeviceBasicInformationClusterServer = vi.fn();
+  }
+  return {
+    RoboticVacuumCleaner: MockRoboticVacuumCleaner,
+    MatterbridgeRvcOperationalStateServer: {},
+  };
+});
+
+vi.mock('matterbridge', () => ({
+  MatterbridgeServiceAreaServer: {
+    with: () => ({}),
+  },
+}));
+
+const { RoombaDevice } = await import('../src/roombaDevice.js');
+
+function makeStatus(overrides: Partial<RoombaStatus> = {}): RoombaStatus {
+  return {
+    running: false,
+    charging: false,
+    docked: false,
+    docking: false,
+    paused: false,
+    stuck: false,
+    batteryLevel: 80,
+    binFull: false,
+    tankLevel: 0,
+    phase: 'stop',
+    errorCode: 0,
+    cycle: 'none',
+    name: 'Combo',
+    missionSqft: 0,
+    missionElapsedMin: 0,
+    avgMissionMin: 0,
+    installedTool: { binInstalled: true, mopInstalled: true, padFaulted: false },
+    ...overrides,
+  };
+}
+
+class MockRoombaConnection extends EventEmitter {
+  status: RoombaStatus;
+  pause = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+  resume = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+  stop = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+  dock = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+  clean = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+  train = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+  find = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+  requestRefresh = vi.fn<(delayMs?: number) => void>();
+
+  constructor(initialStatus: RoombaStatus) {
+    super();
+    this.status = initialStatus;
+  }
+
+  getStatus(): RoombaStatus {
+    return this.status;
+  }
+
+  getDeviceName(): string {
+    return 'Combo';
+  }
+}
+
+function createSilentLogger(): AnsiLogger {
+  return {
+    debug: () => undefined,
+    info: () => undefined,
+    warn: () => undefined,
+    error: () => undefined,
+  } as unknown as AnsiLogger;
+}
+
+async function flushMicrotasks(ticks = 5): Promise<void> {
+  for (let i = 0; i < ticks; i++) {
+    await Promise.resolve();
+  }
+}
+
+describe('RoombaDevice command handlers', () => {
+  afterEach(() => {
+    registeredHandlers.clear();
+    setAttributeCalls.length = 0;
+    vi.useRealTimers();
+  });
+
+  it('calls dock() directly without calling stop() when goHome is invoked while paused', async () => {
+    const conn = new MockRoombaConnection(makeStatus({ paused: true, phase: 'stop', cycle: 'clean' }));
+    new RoombaDevice(conn as unknown as RoombaConnection, createSilentLogger(), 'serial-1', undefined, true);
+
+    const handler = registeredHandlers.get('goHome');
+    expect(handler).toBeDefined();
+
+    // Handler must return immediately so Matter Invoke does not block.
+    const ret = handler!({ request: {} });
+    expect(ret).toBeUndefined();
+
+    await flushMicrotasks();
+
+    expect(conn.stop).not.toHaveBeenCalled();
+    expect(conn.pause).not.toHaveBeenCalled();
+    expect(conn.dock).toHaveBeenCalledTimes(1);
+    expect(conn.requestRefresh).toHaveBeenCalledWith(1500);
+  });
+
+  it('calls dock() directly when goHome is invoked in off-dock Stopped state', async () => {
+    const conn = new MockRoombaConnection(makeStatus({ paused: false, docked: false, phase: 'stop', cycle: 'none' }));
+    new RoombaDevice(conn as unknown as RoombaConnection, createSilentLogger(), 'serial-1', undefined, true);
+
+    registeredHandlers.get('goHome')!({ request: {} });
+    await flushMicrotasks();
+
+    expect(conn.stop).not.toHaveBeenCalled();
+    expect(conn.dock).toHaveBeenCalledTimes(1);
+  });
+
+  it('pauses first, waits until not running, then calls dock() when goHome is invoked while running', async () => {
+    vi.useFakeTimers();
+    const conn = new MockRoombaConnection(makeStatus({ running: true, phase: 'run', cycle: 'clean' }));
+    new RoombaDevice(conn as unknown as RoombaConnection, createSilentLogger(), 'serial-1', undefined, true);
+
+    let pauseResolved = false;
+    conn.pause.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          setTimeout(() => {
+            pauseResolved = true;
+            resolve();
+          }, 500);
+        }),
+    );
+
+    const goHomeResult = registeredHandlers.get('goHome')!({ request: {} });
+    expect(goHomeResult).toBeUndefined();
+    expect(pauseResolved).toBe(false);
+
+    // Advance past pause() completion; still running until Roomba emits stop.
+    await vi.advanceTimersByTimeAsync(500);
+    expect(pauseResolved).toBe(true);
+    expect(conn.pause).toHaveBeenCalledTimes(1);
+    expect(conn.dock).not.toHaveBeenCalled();
+    expect(conn.stop).not.toHaveBeenCalled();
+
+    // Roomba reports phase=stop, cycle=clean -> dock() fires immediately.
+    conn.status = makeStatus({ running: false, paused: true, phase: 'stop', cycle: 'clean' });
+    conn.emit('stateUpdate', conn.status);
+    await flushMicrotasks();
+
+    expect(conn.dock).toHaveBeenCalledTimes(1);
+    expect(conn.requestRefresh).toHaveBeenCalledWith(1500);
+  });
+
+  it('sends the robot home rather than stranding it on stop() on RvcRunMode.changeToMode(Idle)', async () => {
+    const conn = new MockRoombaConnection(makeStatus({ paused: true, phase: 'stop', cycle: 'clean' }));
+    new RoombaDevice(conn as unknown as RoombaConnection, createSilentLogger(), 'serial-1', undefined, true);
+
+    registeredHandlers.get('RvcRunMode.changeToMode')!({ request: { newMode: RUN_MODE_IDLE } });
+    await flushMicrotasks();
+
+    expect(conn.stop).not.toHaveBeenCalled();
+    expect(conn.dock).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores transitional stop/paused heartbeats right after changeToMode(Cleaning) until running', async () => {
+    const conn = new MockRoombaConnection(makeStatus({ docked: false, phase: 'stop', cycle: 'none' }));
+    const dev = new RoombaDevice(conn as unknown as RoombaConnection, createSilentLogger(), 'serial-1', undefined, true);
+    dev.markActive();
+    dev.initializeState();
+    setAttributeCalls.length = 0;
+
+    registeredHandlers.get('RvcRunMode.changeToMode')!({ request: { newMode: RUN_MODE_CLEANING } });
+
+    // Pre-clean Stopped heartbeat arriving on the same tick does not revert Running -> Stopped.
+    conn.emit('stateUpdate', conn.status);
+    await flushMicrotasks();
+    expect(conn.clean).toHaveBeenCalledTimes(1);
+
+    // Transitional startup heartbeat while robot wakes (phase='stop', cycle='clean')
+    conn.status = makeStatus({ paused: true, phase: 'stop', cycle: 'clean' });
+    conn.emit('stateUpdate', conn.status);
+
+    expect(setAttributeCalls.filter((c) => c.attribute === 'operationalState')).toEqual([]);
+
+    // Once robot enters phase='run', operationalState converges to Running (1).
+    conn.status = makeStatus({ running: true, phase: 'run', cycle: 'clean' });
+    conn.emit('stateUpdate', conn.status);
+
+    expect(setAttributeCalls).toContainEqual({
+      cluster: 'rvcOperationalState',
+      attribute: 'operationalState',
+      value: RvcOperationalState.OperationalState.Running,
+    });
+  });
+
+  it('reconciles real stopped state immediately if clean() fails', async () => {
+    const conn = new MockRoombaConnection(makeStatus({ docked: false, phase: 'stop', cycle: 'none' }));
+    conn.clean.mockRejectedValueOnce(new Error('mqtt offline'));
+    const dev = new RoombaDevice(conn as unknown as RoombaConnection, createSilentLogger(), 'serial-1', undefined, true);
+    dev.markActive();
+    dev.initializeState();
+    setAttributeCalls.length = 0;
+
+    registeredHandlers.get('RvcRunMode.changeToMode')!({ request: { newMode: RUN_MODE_CLEANING } });
+    await flushMicrotasks();
+
+    expect(setAttributeCalls).toContainEqual({
+      cluster: 'rvcOperationalState',
+      attribute: 'operationalState',
+      value: RvcOperationalState.OperationalState.Stopped,
+    });
+  });
+});

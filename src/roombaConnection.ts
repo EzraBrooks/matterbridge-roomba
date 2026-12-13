@@ -360,6 +360,7 @@ export interface RoombaInstalledTool {
 export interface RoombaStatus {
   running: boolean;
   charging: boolean;
+  docked: boolean;
   docking: boolean;
   paused: boolean;
   stuck: boolean;
@@ -388,6 +389,7 @@ export class RoombaConnection extends EventEmitter {
   private disconnectEmitted = false;
   private latestState: RobotState = {};
   private refreshTimer: ReturnType<typeof setInterval> | null = null;
+  private postCommandRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly activeRefreshMs: number;
   private readonly idleRefreshMs: number;
   /** Accumulated map of pmap_id -> discovered rooms, populated while `discoverRooms` is on. */
@@ -809,13 +811,15 @@ export class RoombaConnection extends EventEmitter {
 
     const running = phase === 'run';
     const charging = phase === 'charge' || phase === 'recharge';
+    const docked = charging || phase === 'evac';
     const docking = phase === 'hmUsrDock' || phase === 'hmMidMsn' || phase === 'hmPostMsn';
-    const paused = !running && cycle === 'clean' && phase === 'stop';
+    const paused = !running && cycle !== 'none' && phase === 'stop';
     const stuck = phase === 'stuck';
 
     return {
       running,
       charging,
+      docked,
       docking,
       paused,
       stuck,
@@ -833,10 +837,13 @@ export class RoombaConnection extends EventEmitter {
     };
   }
 
+  private getDesiredPollingInterval(status: RoombaStatus): number {
+    return status.running || status.docking || status.paused ? this.activeRefreshMs : this.idleRefreshMs;
+  }
+
   private startPolling(): void {
     this.stopPolling();
-    const status = this.getStatus();
-    const interval = status.running || status.docking ? this.activeRefreshMs : this.idleRefreshMs;
+    const interval = this.getDesiredPollingInterval(this.getStatus());
     this.refreshTimer = setInterval(() => {
       this.refreshState();
     }, interval);
@@ -847,6 +854,25 @@ export class RoombaConnection extends EventEmitter {
       clearInterval(this.refreshTimer);
       this.refreshTimer = null;
     }
+    if (this.postCommandRefreshTimer) {
+      clearTimeout(this.postCommandRefreshTimer);
+      this.postCommandRefreshTimer = null;
+    }
+  }
+
+  /**
+   * Schedule a one-shot state poll shortly after dispatching a command so
+   * Matter attributes converge promptly without blocking the command handler.
+   */
+  requestRefresh(delayMs = 1500): void {
+    if (!this.connected) return;
+    if (this.postCommandRefreshTimer) {
+      clearTimeout(this.postCommandRefreshTimer);
+    }
+    this.postCommandRefreshTimer = setTimeout(() => {
+      this.postCommandRefreshTimer = null;
+      void this.refreshState();
+    }, delayMs);
   }
 
   private async refreshState(): Promise<void> {
@@ -854,13 +880,13 @@ export class RoombaConnection extends EventEmitter {
     try {
       const state = await this.robot.getRobotState(['batPct', 'bin', 'cleanMissionStatus', 'tankLvl']);
       this.mergeState(state);
-      this.emit('stateUpdate', this.getStatus());
+      const status = this.getStatus();
+      this.emit('stateUpdate', status);
 
       // Adjust polling rate based on activity
-      const status = this.getStatus();
-      const desiredInterval = status.running || status.docking ? this.activeRefreshMs : this.idleRefreshMs;
+      const desiredInterval = this.getDesiredPollingInterval(status);
       if (this.refreshTimer) {
-        this.stopPolling();
+        clearInterval(this.refreshTimer);
         this.refreshTimer = setInterval(() => this.refreshState(), desiredInterval);
       }
     } catch (err) {
