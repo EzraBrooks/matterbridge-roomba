@@ -645,6 +645,11 @@ export class RoombaMatterbridgePlatform extends MatterbridgeDynamicPlatform {
     this.reconnectTimers.clear();
     this.reconnectAttempts.clear();
 
+    // Tear down devices and detach listeners before closing connections
+    for (const device of this.roombaDevices.values()) {
+      device.destroy();
+    }
+
     // Disconnect all robots
     for (const [blid, connection] of this.connections) {
       this.log.info(`Disconnecting Roomba ${blid}`);

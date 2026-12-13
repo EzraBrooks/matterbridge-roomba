@@ -4,6 +4,7 @@
 
 import { Local, type RobotState } from 'dorita980';
 import { EventEmitter } from 'events';
+import PQueue from 'p-queue';
 import type { AnsiLogger } from 'matterbridge/logger';
 
 const ROBOT_CIPHERS = ['AES128-SHA256', 'TLS_AES_256_GCM_SHA384'];
@@ -388,6 +389,13 @@ export class RoombaConnection extends EventEmitter {
   private disconnectEmitted = false;
   private latestState: RobotState = {};
   private refreshTimer: ReturnType<typeof setInterval> | null = null;
+  private postCommandRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly refreshQueue = new PQueue({
+    concurrency: 1,
+    timeout: 8_000,
+    throwOnTimeout: true,
+  });
+  private currentRefreshIntervalMs = 0;
   private readonly activeRefreshMs: number;
   private readonly idleRefreshMs: number;
   /** Accumulated map of pmap_id -> discovered rooms, populated while `discoverRooms` is on. */
@@ -833,39 +841,75 @@ export class RoombaConnection extends EventEmitter {
     };
   }
 
+  private getDesiredPollingInterval(status: RoombaStatus): number {
+    return status.running || status.docking ? this.activeRefreshMs : this.idleRefreshMs;
+  }
+
   private startPolling(): void {
     this.stopPolling();
-    const status = this.getStatus();
-    const interval = status.running || status.docking ? this.activeRefreshMs : this.idleRefreshMs;
+    const interval = this.getDesiredPollingInterval(this.getStatus());
+    this.currentRefreshIntervalMs = interval;
     this.refreshTimer = setInterval(() => {
-      this.refreshState();
+      void this.refreshState();
     }, interval);
   }
 
   private stopPolling(): void {
+    this.currentRefreshIntervalMs = 0;
+    this.refreshQueue.clear();
     if (this.refreshTimer) {
       clearInterval(this.refreshTimer);
       this.refreshTimer = null;
     }
+    if (this.postCommandRefreshTimer) {
+      clearTimeout(this.postCommandRefreshTimer);
+      this.postCommandRefreshTimer = null;
+    }
   }
 
-  private async refreshState(): Promise<void> {
-    if (!this.robot || !this.connected) return;
-    try {
-      const state = await this.robot.getRobotState(['batPct', 'bin', 'cleanMissionStatus', 'tankLvl']);
-      this.mergeState(state);
-      this.emit('stateUpdate', this.getStatus());
-
-      // Adjust polling rate based on activity
-      const status = this.getStatus();
-      const desiredInterval = status.running || status.docking ? this.activeRefreshMs : this.idleRefreshMs;
-      if (this.refreshTimer) {
-        this.stopPolling();
-        this.refreshTimer = setInterval(() => this.refreshState(), desiredInterval);
-      }
-    } catch (err) {
-      this.log.debug(`Failed to refresh state for ${this.config.blid}: ${err}`);
+  /**
+   * Schedule a one-shot state poll shortly after dispatching a command so
+   * Matter attributes converge promptly without blocking the command handler.
+   */
+  requestRefresh(delayMs = 1500): void {
+    if (!this.connected) return;
+    if (this.postCommandRefreshTimer) {
+      clearTimeout(this.postCommandRefreshTimer);
     }
+    this.postCommandRefreshTimer = setTimeout(() => {
+      this.postCommandRefreshTimer = null;
+      void this.refreshState();
+    }, delayMs);
+  }
+
+  private refreshState(): Promise<void> {
+    if (!this.robot || !this.connected) return Promise.resolve();
+    if (this.refreshQueue.pending + this.refreshQueue.size > 0) {
+      return this.refreshQueue.onIdle();
+    }
+
+    return this.refreshQueue
+      .add(async () => {
+        if (!this.robot || !this.connected) return;
+        const state = await this.robot.getRobotState(['batPct', 'bin', 'cleanMissionStatus', 'tankLvl']);
+        if (!this.connected) return;
+        this.mergeState(state);
+        const status = this.getStatus();
+        this.emit('stateUpdate', status);
+
+        // Adjust polling rate only when the activity cadence actually shifts.
+        const desiredInterval = this.getDesiredPollingInterval(status);
+        if (this.refreshTimer && desiredInterval !== this.currentRefreshIntervalMs) {
+          clearInterval(this.refreshTimer);
+          this.currentRefreshIntervalMs = desiredInterval;
+          this.refreshTimer = setInterval(() => {
+            void this.refreshState();
+          }, desiredInterval);
+        }
+      })
+      .catch((err) => {
+        this.log.debug(`Failed to refresh state for ${this.config.blid}: ${err}`);
+      });
   }
 
   /**

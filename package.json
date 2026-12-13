@@ -54,7 +54,8 @@
     "prepublishOnly": "npm run clean && npm run build && npm test"
   },
   "dependencies": {
-    "dorita980": "npm:@karlvr/dorita980@^3.2.1"
+    "dorita980": "npm:@karlvr/dorita980@^3.2.1",
+    "p-queue": "^8.1.1"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
