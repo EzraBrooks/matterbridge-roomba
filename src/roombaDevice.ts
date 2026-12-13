@@ -1046,53 +1046,33 @@ export class RoombaDevice {
     this.setCurrentArea(this.selectedAreas[0]);
     // Seed PROG: first area Operating, rest Pending. Flushed to Matter in
     // one write so subscribers see the whole mission picture at mission start.
-    this.initMissionProgress(this.selectedAreas);
+    this.missionProgress = createMissionProgress(this.selectedAreas);
+    this.flushProgress();
     await this.connection.cleanRoom(missionPmapId, missionUserPmapvId, regions);
   }
 
-  /**
-   * While a multi-room mission is in progress, compute which area the robot is
-   * likely cleaning right now and update `currentArea`. Prefers `sqft` progress
-   * (Roomba's own cumulative-cleaned measure, pauses during recharge) over
-   * wall-clock elapsed time. Fallback kicks in for firmware that doesn't emit
-   * `sqft` or when sqft hasn't incremented yet.
-   */
   private advanceCurrentAreaFromProgress(status: RoombaStatus): void {
-    if (this.selectedAreas.length <= 1) return;
-
-    const totalRooms = this.selectedAreas.length;
-    let indexRaw: number;
-    let signal: string;
-
-    const sqftDelta = Math.max(0, status.missionSqft - (this.missionStartSqft ?? 0));
-    if (sqftDelta > 0) {
-      // sqft-driven: advance every `roomCleanSqft` of cleaned area.
-      indexRaw = Math.floor(sqftDelta / this.roomCleanSqft);
-      signal = `sqft=${sqftDelta.toFixed(0)} (threshold ${this.roomCleanSqft}/room)`;
-    } else if (this.missionStartMs !== undefined) {
-      // Time-driven fallback.
-      const elapsedMs = Date.now() - this.missionStartMs;
-      indexRaw = Math.floor(elapsedMs / this.roomCleanDurationMs);
-      signal = `elapsed=${Math.round(elapsedMs / 60000)}min`;
-    } else {
-      return;
-    }
-
-    // Ratchet: never regress past the highest index we've reached this mission.
-    // Skip commands (handled separately) bump missionMaxIndex directly; the
-    // time-based estimate below it is just a safety net that catches up if no
-    // skip was issued.
-    const index = Math.min(Math.max(indexRaw, this.missionMaxIndex), totalRooms - 1);
-    if (index > this.missionMaxIndex) this.missionMaxIndex = index;
-    const targetArea = this.selectedAreas[index];
-    if (targetArea !== this.lastPushed.currentArea) {
+    const step = computeCurrentAreaProgress(
+      status,
+      this.selectedAreas,
+      this.missionStartSqft,
+      this.missionStartMs,
+      this.roomCleanSqft,
+      this.roomCleanDurationMs,
+      this.missionMaxIndex,
+    );
+    if (!step) return;
+    if (step.index > this.missionMaxIndex) this.missionMaxIndex = step.index;
+    if (step.targetArea !== this.lastPushed.currentArea) {
       this.log.info(
-        `Advancing currentArea to ${targetArea} (room ${index + 1}/${totalRooms}, ${signal})`,
+        `Advancing currentArea to ${step.targetArea} (room ${step.index + 1}/${this.selectedAreas.length}, ${step.signal})`,
       );
-      this.setCurrentArea(targetArea);
+      this.setCurrentArea(step.targetArea);
       // PROG: flip rooms before `targetArea` to Completed, `targetArea` to
       // Operating. Preserves any Skipped markers the app-skip handler set.
-      this.advanceProgressTo(targetArea);
+      if (advanceProgressEntries(this.missionProgress, this.selectedAreas, step.targetArea)) {
+        this.flushProgress();
+      }
     }
   }
 
@@ -1129,94 +1109,6 @@ export class RoombaDevice {
     } catch (err) {
       this.log.debug(`setAttribute serviceArea.progress failed: ${err}`);
     }
-  }
-
-  /**
-   * Initialize the progress array when a mission starts. Every selected area
-   * gets `Pending` except the first, which is marked `Operating`.
-   */
-  private initMissionProgress(areaIds: readonly number[]): void {
-    this.missionProgress = areaIds.map((areaId, i) => ({
-      areaId,
-      status: i === 0 ? ServiceArea.OperationalStatus.Operating : ServiceArea.OperationalStatus.Pending,
-    }));
-    this.flushProgress();
-  }
-
-  /**
-   * Mark a specific area's progress state. Idempotent; no-op if the entry
-   * already has the requested status.
-   */
-  private setAreaProgress(areaId: number, status: ServiceArea.OperationalStatus): void {
-    const entry = this.missionProgress.find((p) => p.areaId === areaId);
-    if (!entry) return;
-    if (entry.status === status) return;
-    entry.status = status;
-    this.flushProgress();
-  }
-
-  /**
-   * Advance progress markers to reflect a `currentArea` transition:
-   *   - everything earlier in the selectedAreas list gets `Completed`
-   *     (Option A semantics — we trust the sqft heuristic that advanced us)
-   *   - the new current area gets `Operating`
-   *   - anything after stays whatever it already was (usually Pending)
-   */
-  private advanceProgressTo(areaId: number): void {
-    let changed = false;
-    const targetIdx = this.selectedAreas.indexOf(areaId);
-    if (targetIdx === -1) return;
-    for (let i = 0; i < this.missionProgress.length; i++) {
-      const entry = this.missionProgress[i];
-      const entryIdx = this.selectedAreas.indexOf(entry.areaId);
-      if (entryIdx === -1) continue;
-      let desired = entry.status;
-      if (entryIdx < targetIdx) {
-        // Only mark Completed if not already terminal — preserves Skipped
-        // states that the iRobot-app-skip handler may have set.
-        if (entry.status === ServiceArea.OperationalStatus.Pending || entry.status === ServiceArea.OperationalStatus.Operating) {
-          desired = ServiceArea.OperationalStatus.Completed;
-        }
-      } else if (entryIdx === targetIdx) {
-        desired = ServiceArea.OperationalStatus.Operating;
-      }
-      if (desired !== entry.status) {
-        entry.status = desired;
-        changed = true;
-      }
-    }
-    if (changed) this.flushProgress();
-  }
-
-  /**
-   * Terminate the progress array at mission end. On a clean finish everything
-   * that isn't already Skipped becomes Completed. On error, whatever was
-   * Operating becomes Skipped (the mission ended before that area was done)
-   * and any Pending entries stay Pending (per spec — "not yet started").
-   */
-  private finalizeMissionProgress(errored: boolean): void {
-    if (this.missionProgress.length === 0) return;
-    let changed = false;
-    for (const entry of this.missionProgress) {
-      if (errored) {
-        if (entry.status === ServiceArea.OperationalStatus.Operating) {
-          entry.status = ServiceArea.OperationalStatus.Skipped;
-          changed = true;
-        }
-      } else {
-        if (
-          entry.status === ServiceArea.OperationalStatus.Operating ||
-          entry.status === ServiceArea.OperationalStatus.Pending
-        ) {
-          entry.status = ServiceArea.OperationalStatus.Completed;
-          changed = true;
-        }
-      }
-    }
-    if (changed) this.flushProgress();
-    // Leave the array populated so the controller's UI keeps showing the
-    // last mission's outcome until a new mission starts. Next selectAreas
-    // will reinit.
   }
 
   /**
@@ -1273,13 +1165,17 @@ export class RoombaDevice {
       // PROG: mark the skipped room explicitly before advancing to the next
       // one — otherwise `advanceProgressTo(nextArea)` would overwrite it to
       // Completed (the generic "we moved past this one" inference).
-      this.setAreaProgress(room.areaId, ServiceArea.OperationalStatus.Skipped);
+      if (setAreaProgressEntry(this.missionProgress, room.areaId, ServiceArea.OperationalStatus.Skipped)) {
+        this.flushProgress();
+      }
       if (nextArea !== this.lastPushed.currentArea) {
         this.log.info(
           `Region ${regionId} skipped; advancing currentArea to ${nextArea} (room ${nextIdx + 1}/${this.selectedAreas.length})`,
         );
         this.setCurrentArea(nextArea);
-        this.advanceProgressTo(nextArea);
+        if (advanceProgressEntries(this.missionProgress, this.selectedAreas, nextArea)) {
+          this.flushProgress();
+        }
       }
     }
   }
@@ -1473,7 +1369,9 @@ export class RoombaDevice {
           // Matter 1.4 §1.17.5.6 semantics — Pending stays Pending on error
           // because "not yet started".
           const errored = completionErrorCode !== RvcOperationalState.ErrorState.NoError;
-          this.finalizeMissionProgress(errored);
+          if (finalizeProgressEntries(this.missionProgress, errored)) {
+            this.flushProgress();
+          }
           this.missionActive = false;
           this.missionLastError = 0;
         }
@@ -1605,6 +1503,144 @@ export function preRunMopGuard(
     };
   }
   return null;
+}
+
+/**
+ * Compute which area the robot is likely cleaning right now during a multi-room
+ * mission. Prefers `sqft` progress over wall-clock elapsed time and applies the
+ * monotonic `missionMaxIndex` ratchet.
+ */
+export function computeCurrentAreaProgress(
+  status: Pick<RoombaStatus, 'missionSqft'>,
+  selectedAreas: readonly number[],
+  missionStartSqft: number | undefined,
+  missionStartMs: number | undefined,
+  roomCleanSqft: number,
+  roomCleanDurationMs: number,
+  missionMaxIndex: number,
+  now = Date.now(),
+): { index: number; targetArea: number; signal: string } | null {
+  if (selectedAreas.length <= 1) return null;
+
+  const totalRooms = selectedAreas.length;
+  let indexRaw: number;
+  let signal: string;
+
+  const sqftDelta = Math.max(0, status.missionSqft - (missionStartSqft ?? 0));
+  if (sqftDelta > 0) {
+    // sqft-driven: advance every `roomCleanSqft` of cleaned area.
+    indexRaw = Math.floor(sqftDelta / roomCleanSqft);
+    signal = `sqft=${sqftDelta.toFixed(0)} (threshold ${roomCleanSqft}/room)`;
+  } else if (missionStartMs !== undefined) {
+    // Time-driven fallback.
+    const elapsedMs = now - missionStartMs;
+    indexRaw = Math.floor(elapsedMs / roomCleanDurationMs);
+    signal = `elapsed=${Math.round(elapsedMs / 60000)}min`;
+  } else {
+    return null;
+  }
+
+  // Ratchet: never regress past the highest index we've reached this mission.
+  // Skip commands (handled separately) bump missionMaxIndex directly; the
+  // time-based estimate below it is just a safety net that catches up if no
+  // skip was issued.
+  const index = Math.min(Math.max(indexRaw, missionMaxIndex), totalRooms - 1);
+  return { index, targetArea: selectedAreas[index], signal };
+}
+
+/**
+ * Initialize the progress array when a mission starts. Every selected area
+ * gets `Pending` except the first, which is marked `Operating`.
+ */
+export function createMissionProgress(
+  areaIds: readonly number[],
+): Array<{ areaId: number; status: ServiceArea.OperationalStatus }> {
+  return areaIds.map((areaId, i) => ({
+    areaId,
+    status: i === 0 ? ServiceArea.OperationalStatus.Operating : ServiceArea.OperationalStatus.Pending,
+  }));
+}
+
+/**
+ * Mark a specific area's progress state. Idempotent; returns false if unchanged.
+ */
+export function setAreaProgressEntry(
+  entries: Array<{ areaId: number; status: ServiceArea.OperationalStatus }>,
+  areaId: number,
+  status: ServiceArea.OperationalStatus,
+): boolean {
+  const entry = entries.find((p) => p.areaId === areaId);
+  if (!entry || entry.status === status) return false;
+  entry.status = status;
+  return true;
+}
+
+/**
+ * Advance progress markers to reflect a `currentArea` transition:
+ *   - everything earlier in the selectedAreas list gets `Completed`
+ *     (Option A semantics — we trust the sqft heuristic that advanced us)
+ *   - the new current area gets `Operating`
+ *   - anything after stays whatever it already was (usually Pending)
+ */
+export function advanceProgressEntries(
+  entries: Array<{ areaId: number; status: ServiceArea.OperationalStatus }>,
+  selectedAreas: readonly number[],
+  areaId: number,
+): boolean {
+  let changed = false;
+  const targetIdx = selectedAreas.indexOf(areaId);
+  if (targetIdx === -1) return false;
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    const entryIdx = selectedAreas.indexOf(entry.areaId);
+    if (entryIdx === -1) continue;
+    let desired = entry.status;
+    if (entryIdx < targetIdx) {
+      // Only mark Completed if not already terminal — preserves Skipped
+      // states that the iRobot-app-skip handler may have set.
+      if (entry.status === ServiceArea.OperationalStatus.Pending || entry.status === ServiceArea.OperationalStatus.Operating) {
+        desired = ServiceArea.OperationalStatus.Completed;
+      }
+    } else if (entryIdx === targetIdx) {
+      desired = ServiceArea.OperationalStatus.Operating;
+    }
+    if (desired !== entry.status) {
+      entry.status = desired;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+/**
+ * Terminate the progress array at mission end. On a clean finish everything
+ * that isn't already Skipped becomes Completed. On error, whatever was
+ * Operating becomes Skipped (the mission ended before that area was done)
+ * and any Pending entries stay Pending (per spec — "not yet started").
+ */
+export function finalizeProgressEntries(
+  entries: Array<{ areaId: number; status: ServiceArea.OperationalStatus }>,
+  errored: boolean,
+): boolean {
+  if (entries.length === 0) return false;
+  let changed = false;
+  for (const entry of entries) {
+    if (errored) {
+      if (entry.status === ServiceArea.OperationalStatus.Operating) {
+        entry.status = ServiceArea.OperationalStatus.Skipped;
+        changed = true;
+      }
+    } else {
+      if (
+        entry.status === ServiceArea.OperationalStatus.Operating ||
+        entry.status === ServiceArea.OperationalStatus.Pending
+      ) {
+        entry.status = ServiceArea.OperationalStatus.Completed;
+        changed = true;
+      }
+    }
+  }
+  return changed;
 }
 
 /**
